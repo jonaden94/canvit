@@ -25,6 +25,7 @@ class SaccadeStats:
         self.grid = int(round(self.cells.shape[0] ** 0.5))
         self.cell = 2.0 / self.grid
         self.len: list[Tensor] = []  # [B, T-1] taken lengths
+        self.tgt: list[Tensor] = []  # [B, T-1] target distance from the fixation each saccade starts at (inf: absent)
         self.present: list[Tensor] = []
         self.p: dict[int, dict[str, list[Tensor]]] = {t: {} for t in range(1, T)}
 
@@ -33,15 +34,17 @@ class SaccadeStats:
         c = torch.stack(centres, dim=1).float()  # [B, T, 2]
         self.len.append((c[:, 1:] - c[:, :-1]).norm(dim=-1).cpu())
         self.present.append(present.cpu())
-        if not probs:
-            return
         b = boxes.float()[:, None] if boxes.dim() == 2 else boxes.float()
         ok = ~torch.isnan(b).any(-1)
         bb = torch.nan_to_num(b)
+        mid = torch.stack([(bb[..., 1] + bb[..., 3]) / 2, (bb[..., 0] + bb[..., 2]) / 2], dim=-1)  # (cy, cx)
+        self.tgt.append(torch.stack([(mid - c[:, t - 1, None]).norm(dim=-1).masked_fill(~ok, float("inf")).amin(1)
+                                     for t in range(1, self.T)], dim=1).cpu())
+        if not probs:
+            return
         x, y = self.cells[:, 1][None, :, None], self.cells[:, 0][None, :, None]
         ins = ((x >= bb[:, None, :, 0]) & (x <= bb[:, None, :, 2]) & (y >= bb[:, None, :, 1])
                & (y <= bb[:, None, :, 3]) & ok[:, None]).any(-1).float()  # [B, A]
-        mid = torch.stack([(bb[..., 1] + bb[..., 3]) / 2, (bb[..., 0] + bb[..., 2]) / 2], dim=-1)  # (cy, cx)
         for t, p in enumerate(probs, 1):
             cur = c[:, t - 1]
             d = torch.cdist(cur, self.cells)
@@ -61,7 +64,7 @@ class SaccadeStats:
 
     def result(self) -> dict[str, float]:
         out: dict[str, float] = {}
-        L, pres = torch.cat(self.len), torch.cat(self.present)
+        L, pres, tg = torch.cat(self.len), torch.cat(self.present), torch.cat(self.tgt)
         human = human_counts("valid")
         w1s = []
         for t in range(1, self.T):
@@ -73,6 +76,8 @@ class SaccadeStats:
             w1s.append(w1)
             out[f"sacc_w1_t{t}"], out[f"sacc_tv_t{t}"] = w1, float((q - h).abs().sum() / 2)
             out[f"sacc_len_sd_t{t}"] = float(L[:, t - 1].std())
+            # humans (COCO-Search18 valid, same units): 0.36 / 0.77 / 0.69 at t1 / t2 / t3
+            out[f"len_rho_taken_t{t}"] = _spearman(L[pres, t - 1], tg[pres, t - 1])
             r = {key: torch.cat(v) for key, v in self.p[t].items()}
             if not r:
                 continue

@@ -82,4 +82,4 @@ class SaccadePrior:
             return
         r = self.row(t)
         p = self.price[r] + self.lr * ((usage + 1e-3) / (self.h[r] + 1e-3)).log()
-        self.price[r] = (p - (p * self.h[r]).sum()).clamp(-8, 8)
+        self.price[r] = (p - (p * self.h[r]).sum()).clamp(-12, 12)
