@@ -36,6 +36,7 @@ from canvit.core.policy import (
 )
 from canvit.core.policy.features import EFCOPY
 from canvit.harness.config import FoveatedScaleConfig, JointPolicyConfig
+from canvit.harness.policy.saccade_prior import SaccadePrior
 from canvit.harness.policy.joint import BETA_FEATURES, JointPolicy, SaccadeCost, TwinCritic
 from canvit.harness.policy.rl import PG, SAC, VPG, Objective, QReg, resolve_reward
 from canvit.harness.rollout.selector import PolicySelector, RandomSelector, TokenPolicySelector
@@ -261,6 +262,11 @@ def build_policy(
     # user's `dueling` knob to turn off. QReg honors the knob; plain PG never gets one
     # (softmax is shift-invariant, so a V(s) it cannot train would be dead weight).
     dueling = isinstance(obj, VPG) or (isinstance(obj, QReg) and obj.dueling)
+    if rl.saccade_prior != "none" and not (isinstance(obj, PG) and obj.entropy_target is not None and is_foveated
+                                           and saccade_cost.form == "none" and reward.kind != "terminal"
+                                           and not rl.select_bn_eval):
+        raise ValueError("saccade_prior needs objective='pg' with a dual step (entropy_target set), a fixation grid, a "
+                         "per-glimpse reward, no saccade_cost and no select_bn_eval")
     if rl.efference_copy and isinstance(obj, SAC):
         raise ValueError("efference_copy with objective='sac': the critics read the state encoder's "
                          "features, which do not carry it")
@@ -289,6 +295,8 @@ def build_policy(
         prime_on_policy=rl.prime_on_policy if isinstance(obj, QReg) else 1.0,
         feats_detached=rl.feats_detached, select_bn_eval=rl.select_bn_eval, generator=generator,
         efference_copy=rl.efference_copy,
+        prior=None if rl.saccade_prior == "none" else SaccadePrior(
+            vp_flat=vp_flat, lr=rl.saccade_prior_lr, device=device, pooled=rl.saccade_prior == "human_pooled"),
     )
 
     jp = JointPolicy(
@@ -296,7 +304,7 @@ def build_policy(
         rl_weight=rl.rl_weight, keep_random_branch=rl.keep_random_branch, second_branch=rl.second_branch,
         target_momentum=rl.target_momentum, device=device,
         prime_target=rl.prime_on_policy, prime_warmup=rl.policy_warmup_steps,
-        reward=reward, saccade_cost=saccade_cost,
+        reward=reward, saccade_cost=saccade_cost, kl_target=rl.saccade_prior_kl,
     )
     if isinstance(obj, PG) and obj.entropy_target is not None:
         alpha0 = obj.entropy_bonus if obj.alpha_init is None else obj.alpha_init

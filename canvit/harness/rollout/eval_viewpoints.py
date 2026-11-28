@@ -327,7 +327,7 @@ def open_loop_viewpoints(
     raise ValueError(f"unknown eval policy: {policy!r}")
 
 
-def deploy_selector(joint: Any) -> Any:
+def deploy_selector(joint: Any, *, mode: str = "argmax") -> Any:
     """The learned policy in DEPLOY configuration: pure argmax, no exploration.
 
     ``prime_on_policy=1.0`` is the deployed rule (and consumes no RNG, so a deploy eval
@@ -340,7 +340,7 @@ def deploy_selector(joint: Any) -> Any:
         "eval_policy='policy' needs a trained scorer, but this run has no policy. Either "
         "train one (--preset policy_only / joint) or pick an open-loop eval policy."
     )
-    return replace(joint.policy_selector, mode="argmax", prime_on_policy=1.0)
+    return replace(joint.policy_selector, mode=mode, prime_on_policy=1.0)
 
 
 def deploy_rollout_viewpoints(
@@ -353,6 +353,7 @@ def deploy_rollout_viewpoints(
     n: int,
     cond: Any = None,
     prob_maps: list | None = None,
+    mode: str = "argmax",
 ) -> list[Viewpoint]:
     """Run the closed-loop deploy rollout, returning the viewpoints it actually took.
 
@@ -380,7 +381,9 @@ def deploy_rollout_viewpoints(
     assert t0_type == ViewpointType.FULL, (
         f"eval_policy='policy' requires a FULL t0 anchor, got {t0_type}")
 
-    sel = deploy_selector(joint)
+    sel = deploy_selector(joint, mode=mode)
+    if mode == "sample":  # the global RNG (validation forks it), never the training generator
+        sel.generator = None
     scorer = joint.scorer
     was_training = scorer.training
     scorer.eval()

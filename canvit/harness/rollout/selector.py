@@ -95,6 +95,9 @@ class PolicySelector:
     byte-identical to before, no extra state."""
     efcopy_sigma: float | None = None
     """The bump's sigma in scene units ([-1, 1]); None = one policy-grid cell (2 / grid)."""
+    prior: object | None = None
+    """A ``harness.policy.saccade_prior.SaccadePrior``: its log prior (from the current fixation) is added to the
+    scores and stashed as ``last_aux['log_prior']`` / ``['centres']``. None (default): unchanged."""
     _last_centres: Tensor | None = field(default=None, init=False, repr=False)
     # the current fixation (efference_copy); init=False: a dataclasses.replace copy (deploy_selector)
     # starts empty, so nothing from training leaks into a deploy rollout
@@ -125,7 +128,7 @@ class PolicySelector:
     def note_fixation(self, centres: Tensor) -> None:
         """The fixation actually taken, when the caller overrides this selector's pick (teacher-forced
         evaluation): the efference copy must show where the model looks, not what it proposed."""
-        if self.efference_copy:
+        if self.efference_copy or self.prior is not None:
             self._last_centres = centres.detach()
 
     def select(
@@ -142,7 +145,7 @@ class PolicySelector:
             full = self.fallback.select(
                 vp_type=vp_type, ctx=ctx, t=t, batch_size=batch_size, device=device, state=state
             )
-            if self.efference_copy:
+            if self.efference_copy or self.prior is not None:
                 self._last_centres = full.centers.detach()
             return full
         if self.feats_detached:  # cut the backbone from the policy graph (scorer still learns)
@@ -160,6 +163,11 @@ class PolicySelector:
             scores = self.net(feats.float()).reshape(batch_size, -1)  # type: ignore[operator]
         else:
             scores = self.net(feats.float(), cond=cond).reshape(batch_size, -1)  # type: ignore[operator]
+        log_prior = None
+        if self.prior is not None:
+            assert not self.select_bn_eval and self._last_centres is not None
+            log_prior = self.prior.log_prior(self._last_centres, t)  # type: ignore[attr-defined]
+            scores = scores + log_prior
         if self.select_bn_eval:
             # Mode (b): SELECT under eval-mode BN (running stats), keeping `scores` — the
             # train-mode forward — for the loss. See the field docstring.
@@ -185,8 +193,10 @@ class PolicySelector:
                 on_pol = torch.rand(batch_size, device=device, generator=self.generator) < self.prime_on_policy
                 idx = torch.where(on_pol, idx, rand_idx)
         self.last_aux = {"feats": feats, "flat_idx": idx, "scores": scores}
+        if self.prior is not None:
+            self.last_aux |= {"log_prior": log_prior, "centres": self._last_centres}
         acts = self.vp_flat[idx]
-        if self.efference_copy:
+        if self.efference_copy or self.prior is not None:
             self._last_centres = acts[:, :2].detach()
         scales = acts[:, 2].contiguous()
         if self.fallback.is_foveated:

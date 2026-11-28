@@ -158,6 +158,8 @@ class JointPolicy:
     ema_abs: dict[int, Tensor] = field(default_factory=dict)  # per-depth state of reward_scale='ema_abs'
     saccade_cost: SaccadeCost = field(default_factory=SaccadeCost)
     """Optional per-saccade cost (PG, QReg; not VPG). The default is off."""
+    kl_target: float = 0.0  # saccade prior only: the KL budget on the reward-carrying trials
+    _prior_log: list = field(default_factory=list)  # saccade prior: per-glimpse logged values
     _rollout_saccades: list = field(default_factory=list)  # inline path: this rollout's (mean len, mean cost)
     _rollout_entropies: list = field(default_factory=list)  # entropy_update='per_rollout' accumulator
     _logged_entropies: list = field(default_factory=list)  # inline PG: this rollout's entropies, for logging
@@ -327,6 +329,8 @@ class JointPolicy:
             "running": {d: (rn.mean, rn.sq, rn.count) for d, rn in self.running.items()},
             "log_alpha": None if self.log_alpha is None else self.log_alpha.detach().cpu(),
         }
+        if self.prior is not None:
+            sd["saccade_price"] = self.prior.price.detach().cpu()
         if self.ema_abs:  # only reward_scale='ema_abs' has this state; absent key = historical sidecar
             sd["ema_abs"] = {d: v.detach().cpu() for d, v in self.ema_abs.items()}
         if self.critic is not None:  # SAC only; absent keys = historical sidecar
@@ -340,6 +344,8 @@ class JointPolicy:
         for d, (mean, sq, count) in sd.get("running", {}).items():
             rn = self._norm(int(d))
             rn.mean, rn.sq, rn.count = mean.to(self.device), sq.to(self.device), count
+        if sd.get("saccade_price") is not None and self.prior is not None:
+            self.prior.price = sd["saccade_price"].to(self.device)
         if sd.get("log_alpha") is not None and self.log_alpha is not None:
             self.log_alpha = sd["log_alpha"].to(self.device)
         self.ema_abs = {int(d): v.to(self.device) for d, v in sd.get("ema_abs", {}).items()}
@@ -354,6 +360,39 @@ class JointPolicy:
             rn = RunningNorm(momentum=self.target_momentum, device=self.device)
             self.running[depth] = rn
         return rn
+
+    @property
+    def prior(self):
+        """The saccade-length prior of the policy selector, or None."""
+        return getattr(self.policy_selector, "prior", None)
+
+    def prior_loss(self, *, depth: int, scores: Tensor, flat_idx: Tensor, reward: Tensor, mask: Tensor | None,
+                   log_prior: Tensor, centres: Tensor) -> Tensor:
+        """PG with KL(policy || prior) in place of the entropy bonus: -mean over rewarded rows of target * log pi(a)
+        + alpha * mean over ALL rows of the KL; alpha's dual step (``end_rollout``) holds the rewarded rows' KL at
+        ``kl_target``. Also takes the price step of the prior from this glimpse's average length usage."""
+        obj, prior = self.objective, self.prior
+        assert isinstance(obj, PG) and self.log_alpha is not None and prior is not None
+        target = self._standardize(depth, reward, mask)
+        logp = torch.log_softmax(scores.float(), dim=1)
+        kl = (logp.exp() * (logp - log_prior)).sum(dim=1)
+        sel = torch.ones_like(kl, dtype=torch.bool) if mask is None or not bool(mask.any()) else mask
+        taken = logp.gather(1, flat_idx[:, None]).squeeze(1)
+        pg = -(target * taken)[sel].mean() if mask is None or bool(mask.any()) else taken.sum() * 0.0
+        with torch.no_grad():
+            use = prior.usage(logp.exp(), centres)
+            avg, h = use.mean(0), prior.h[prior.row(depth)]
+            self._prior_log.append({
+                "policy_entropy": -(logp.exp() * logp).sum(1)[sel].mean(), "kl_rewarded": kl[sel].mean(),
+                "kl_unrewarded": kl[~sel].mean() if bool((~sel).any()) else kl.sum() * 0,
+                "len_kl_human": (avg * (avg / h).log().nan_to_num(0, 0, 0)).sum(),  # average usage vs human bins
+                "len_mi": (avg.clamp_min(1e-9).log().neg() * avg).sum()
+                          - (use.clamp_min(1e-9).log().neg() * use).sum(1).mean(),
+                "saccade_len": (logp.exp() * torch.cdist(centres.float(), prior.cells)).sum(1).mean(),
+                "price_max": prior.price[prior.row(depth)].abs().max()})
+            prior.update(depth, avg)
+            self._rollout_entropies.append(-kl[sel].mean().detach())
+        return self.rl_weight * (pg + self._alpha(obj) * kl.mean())
 
     @property
     def defers_credit(self) -> bool:
@@ -418,8 +457,18 @@ class JointPolicy:
         if self._rollout_entropies and not isinstance(self.objective, SAC):
             obj = self.objective
             assert isinstance(obj, PG)
-            self._entropy_step(obj, torch.stack(self._rollout_entropies).mean())
+            if self.prior is not None:  # the rollout values are -KL: alpha grows while the KL is above its budget
+                entropy_floor_step(log_alpha=self.log_alpha, entropy=torch.stack(self._rollout_entropies).mean(),
+                                   target=-self.kl_target, alpha_lr=obj.alpha_lr,
+                                   alpha_min=obj.entropy_bonus if obj.alpha_min is None else obj.alpha_min,
+                                   alpha_max=ALPHA_MAX if obj.alpha_max is None else obj.alpha_max)
+            else:
+                self._entropy_step(obj, torch.stack(self._rollout_entropies).mean())
             self._rollout_entropies = []
+        if self._prior_log:
+            self.last_step = {k: torch.stack([d[k] for d in self._prior_log]).mean().float() for k in self._prior_log[0]}
+            self.last_step["alpha"] = torch.as_tensor(self._alpha(self.objective)).detach().float()
+            self._prior_log = []
         if self._logged_entropies:
             self.last_step = {"policy_entropy": torch.stack(self._logged_entropies).mean().float(),
                               "alpha": torch.as_tensor(self._alpha(self.objective)).detach().float()}
@@ -544,7 +593,8 @@ class JointPolicy:
     def glimpse_loss(self, *, depth: int, scores: Tensor, flat_idx: Tensor, reward: Tensor,
                      mask: Tensor | None = None, extra_idx: Tensor | None = None,
                      extra_reward: Tensor | None = None, saccade_len: Tensor | None = None,
-                     saccade_beta: Tensor | None = None) -> Tensor:
+                     saccade_beta: Tensor | None = None, log_prior: Tensor | None = None,
+                     centres: Tensor | None = None) -> Tensor:
         """The weighted policy loss for ONE glimpse. ``scores`` [B, A] carries grad
         (the train-mode scorer forward); ``flat_idx`` [B] is the taken candidate;
         ``reward`` [B] is the raw fractional distill-MSE reduction (detached). ``mask``: as
@@ -555,6 +605,10 @@ class JointPolicy:
         obj = self.objective
         if not (isinstance(obj, QReg) and extra_idx is None):
             self._require_pg_for_mask(mask)
+        if log_prior is not None:
+            assert centres is not None and extra_idx is None and saccade_len is None
+            return self.prior_loss(depth=depth, scores=scores, flat_idx=flat_idx, reward=reward, mask=mask,
+                                   log_prior=log_prior, centres=centres)
         cost = self._glimpse_cost(saccade_len, saccade_beta)
         if isinstance(obj, PG):
             # Historical default (fractional, running_mean + running_std / z_subtract_only)

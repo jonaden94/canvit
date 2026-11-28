@@ -672,6 +672,10 @@ class SearchRunTask:
                 # the selector's own input (with the efference copy at ``centres`` = the fixation just taken)
                 feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx])
                 scores = joint.scorer(feats, cond=cond)
+                prior = getattr(joint.policy_selector, "prior", None)
+                if prior is not None:  # saccade index 1 for every panel: the figure does not know t
+                    c = torch.zeros(len(idx), 2, device=scores.device) if centres is None else centres[idx]
+                    scores = scores.reshape(len(idx), -1) + prior.log_prior(c, 1)
         finally:
             enc.prev = prev
         g = int(round(scores[0].numel() ** 0.5))
@@ -738,7 +742,8 @@ class SearchRunTask:
 
     # --- evaluation --------------------------------------------------------
     def _rollout_metrics(self, *, model, images, targets, boxes, T, cg, amp, choose=None, joint=None,
-                         record: list | None = None, scene_target: Tensor | None = None):
+                         record: list | None = None, scene_target: Tensor | None = None,
+                         mode: str = "argmax", stats=None, present=None):
         """One closed-loop episode of ``T`` glimpses.
 
         t0 is the centred fixation. Later fixations come from ``choose(t, logits, visited)``
@@ -758,6 +763,8 @@ class SearchRunTask:
         checks: dict[str, list[Tensor]] = {k: [] for k in ("argmax_in", "argmax_overlap", "fix_in", "fix_overlap",
                                                             "cos_in", "cos_overlap", "scene_cos", "saccade_len")}
         prev_centre: list[Tensor] = []  # the previous fixation, for the saccade length
+        fixations: list[Tensor] = []
+        probs: list[Tensor] = []
         cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
         frac = self.cfg.overlap_box_frac
         visited = torch.zeros(B, cg * cg, dtype=torch.bool, device=images.device)
@@ -789,6 +796,7 @@ class SearchRunTask:
             checks["saccade_len"].append((centre - prev_centre[0]).norm(dim=-1) if prev_centre
                                          else torch.zeros(B, device=centre.device))
             prev_centre[:] = [centre]
+            fixations.append(centre)
             if cosine or scene_target is not None:
                 scene = model.predict_scene(hidden.float()).float()  # standardized DINOv3 patch features
                 if scene_target is not None:
@@ -811,7 +819,8 @@ class SearchRunTask:
         if joint is not None:
             deploy_rollout_viewpoints(joint=joint, advance=advance, t0_type=ViewpointType.FULL,
                                       batch_size=B, device=images.device, n=T,
-                                      cond=lambda: self._policy_cond(model, targets))
+                                      cond=lambda: self._policy_cond(model, targets), mode=mode,
+                                      prob_maps=probs if stats is not None else None)
         else:
             assert choose is not None
             sel = self._random_selector()
@@ -823,7 +832,28 @@ class SearchRunTask:
                 state = advance(vp, state, t)
                 if t < T - 1:
                     vp = choose(sel, ctx, last_logits[0], visited)
+        if stats is not None:
+            stats.add(fixations, boxes=boxes, present=present, probs=probs)
         return losses, presences, checks
+
+    def _blind(self, device):
+        """Draw from the untilted human saccade-length prior around the current fixation: the same lengths as a
+        prior-trained policy, without the image."""
+        from canvit.core.policy import fixation_candidates
+        from canvit.harness.policy.saccade_prior import SaccadePrior
+        vp_flat = fixation_candidates(32).reshape(-1, 3).to(device)
+        prior = SaccadePrior(vp_flat=vp_flat, lr=0.0, device=device)
+        cur: dict = {"t": 0, "c": None}
+
+        def choose(sel, ctx, logits, visited):
+            B = logits.shape[0]
+            cur["t"] += 1
+            c = torch.zeros(B, 2, device=device) if cur["t"] == 1 else cur["c"]
+            idx = torch.multinomial(prior.log_prior(c, cur["t"]).exp(), 1).squeeze(1)
+            cur["c"] = vp_flat[idx, :2]
+            scales, _ = sel.view_scales(rollout_scales=ctx.rollout_scales, batch_size=B, device=device)
+            return Viewpoint(centers=cur["c"], scales=scales)
+        return choose
 
     def _greedy(self, cg: int):
         """Fixate the current heatmap's argmax among cells not yet visited."""
@@ -862,7 +892,7 @@ class SearchRunTask:
         ``presence_acc`` (and ``found_mean``) per retina), and its figures under ``visualization/<retina>/``."""
         T = self.cfg.n_timesteps
         pct = percent_label(self.cfg.overlap_box_frac)
-        policies = [p for p in self.cfg.eval_policies if p != "policy" or joint is not None]
+        policies = [p for p in self.cfg.eval_policies if p not in ("policy", "sample") or joint is not None]
         if not policies:
             raise ValueError(f"no fixation rule to validate: --cfg.eval-policies {self.cfg.eval_policies} without a "
                              "trained policy; list random and/or greedy")
@@ -986,6 +1016,13 @@ class SearchRunTask:
         keys = ("kl", "tpos", "tneg", "fpos", "sac", *crit, *(f"correct_{c}" for c in crit))
         sums = {p: {k: [0.0] * T for k in keys} for p in policies}
         n_tp = n_ta = 0
+        stats = None
+        if self.cfg.saccade_stats:
+            from canvit.core.policy import fixation_candidates
+
+            from .saccade_stats import SaccadeStats
+            cells = fixation_candidates(32).reshape(-1, 3)[:, :2].to(device)
+            stats = {p: SaccadeStats(T, cells) for p in policies}
         # Release val only (batch["band"]): the last glimpse's metrics per class-size band (release spec 5).
         from .release import BANDS
         band_sums = {p: [dict.fromkeys(("n", "n_tp", "presence_ok", *crit, *(f"correct_{c}" for c in crit)), 0.0)
@@ -1016,8 +1053,14 @@ class SearchRunTask:
                     record = [] if (do_viz and vb == 0) else None
                     kw = dict(model=model, images=images, targets=targets, boxes=boxes, T=T, cg=cg, amp=amp,
                               record=record, scene_target=scene_target)
+                    if stats is not None:
+                        kw |= {"stats": stats[p], "present": present}
                     if p == "policy":
                         losses, pres, chk = self._rollout_metrics(**kw, joint=joint)
+                    elif p == "sample":  # the learned policy, SAMPLED as in training (a prior holds in distribution)
+                        losses, pres, chk = self._rollout_metrics(**kw, joint=joint, mode="sample")
+                    elif p == "blind":  # the saccade prior alone: human lengths, random directions, no image
+                        losses, pres, chk = self._rollout_metrics(**kw, choose=self._blind(device))
                     elif p == "greedy":
                         losses, pres, chk = self._rollout_metrics(**kw, choose=self._greedy(cg))
                     elif p == "random":
@@ -1089,6 +1132,10 @@ class SearchRunTask:
                 full[f"saccade_len_t{t}_{p}"] = s["sac"][t] / max(n, 1)
             if T > 1:
                 full[f"saccade_len_{p}"] = sum(s["sac"][1:]) / max(n * (T - 1), 1)
+        stat_keys: dict[str, float] = {}
+        if stats is not None:
+            stat_keys = {f"{k}_{p}": v for p in policies for k, v in stats[p].result().items()}
+            full |= stat_keys
         band_keys: list[str] = []
         if has_bands:
             for p in policies:
@@ -1106,7 +1153,7 @@ class SearchRunTask:
         out = {f"{k}_t{t}_{p}": full[f"{k}_t{t}_{p}"]
                for k in names for p in policies for t in range(T) if k in per_glimpse or t == T - 1}
         out |= {k: v for k, v in full.items() if k.startswith(("found_cos", "scene_cos", "saccade_len"))}
-        return full, out | {k: full[k] for k in band_keys}
+        return full, out | stat_keys | {k: full[k] for k in band_keys}
 
     @staticmethod
     def _accumulate_bands(bsums: list[dict], band: Tensor, *, present: Tensor, pres: Tensor | None,

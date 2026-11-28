@@ -235,6 +235,9 @@ class SearchConfig:
     """Glimpses per episode: the centred t0 fixation plus n-1 chosen ones. None = 4 (Haoze) for
     ``prompt.cue='class'``, 10 for ``'prompt'`` (the metric of record averages t1..t9). Prompt-cued search trains
     with its own length (``prompt.train_timesteps``); validation always runs this many."""
+    saccade_stats: bool = False
+    """Validation also reports saccade-length and image-dependence statistics per rule (``saccade_stats.py``); the
+    rules ``sample`` (the policy sampled) and ``blind`` (the human length prior alone) exist for it."""
     eval_policies: tuple[str, ...] | None = None
     """Fixation policies run at every validation. ``random``: seeded random fixations.
     ``greedy``: the argmax of the current task heatmap, never revisiting a cell.

@@ -167,6 +167,15 @@ class JointPolicyConfig:
     unchanged canvas feature groups. Without it the policy sees only the canvas, which shows every glimpse
     so far but not which one is the current fixation (needed to learn short saccades under a saccade
     cost). Off (default): every run unchanged. Refused for SAC and policy tokens."""
+    saccade_prior: Literal["none", "human", "human_pooled"] = "none"
+    """``human``: the policy's scores are added to the log of a prior over saccade LENGTH (human
+    COCO-Search18 train statistics per saccade index; ``human_pooled``: one histogram for all), and PG is
+    regularised by KL(policy || prior) instead of the entropy, see ``harness/policy/saccade_prior.py``. Fixation
+    grids of 32x32 only, objective='pg'. ``none`` (default): every run unchanged."""
+    saccade_prior_kl: float = 2.0
+    """KL budget in nats on the reward-carrying trials: alpha grows while the mean KL is above it, decays below."""
+    saccade_prior_lr: float = 0.0
+    """Step of the per-bin price that holds the AVERAGE length histogram at the human one (0 = no price)."""
     saccade_cost: Literal["none", "log"] = "none"
     """``log``: c(d) = log(1 + d / r), r = ``saccade_cost_r`` (default: half a policy-grid cell) — the
     form that fits human saccade lengths best post hoc; with a large r it is linear in d (the

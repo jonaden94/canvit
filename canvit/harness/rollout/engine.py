@@ -472,7 +472,9 @@ def run_rollout(
                     extra_kw = {"extra_idx": e_idx, "extra_reward": e_rew}
                 prev_pi_loss = cur_pi
                 ploss = joint.glimpse_loss(depth=t, scores=aux["scores"], flat_idx=aux["flat_idx"], reward=reward,
-                                           **mask_kw, **extra_kw, **({"saccade_len": sacc_len, **beta_kw}
+                                           **mask_kw, **extra_kw,
+                                           **({k: aux[k] for k in ("log_prior", "centres")} if "log_prior" in aux else {}),
+                                           **({"saccade_len": sacc_len, **beta_kw}
                                                                      if measure_saccades else {}))
                 # chunk_loss is divided by n_glimpses below, but there are only
                 # n_glimpses-1 POLICY glimpses (t0 is the anchor and carries no policy
