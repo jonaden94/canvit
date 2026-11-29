@@ -124,3 +124,37 @@ def test_hit_bonus_pays_once_per_episode_and_only_inside_the_box(fake_cs18):
     assert b.glimpse_bonus(inside, 1).tolist() == [0.5, 0.0]  # a new episode resets
     assert not hasattr(BoundSearchTask(model=None, targets=torch.tensor([0, 1]), boxes=boxes, canvas_grid=32,
                                        cfg=_cfg(root, supervise="every")), "glimpse_bonus")
+
+
+def test_a_budget_family_gives_each_row_its_own_lengths_and_price():
+    p = SaccadePrior(vp_flat=fixation_candidates(32).reshape(-1, 3), lr=0.3, device=torch.device("cpu"),
+                     scales=(0.5, 1.0, 1.6), scale_eval=1.0)
+    c = torch.zeros(3, 2)
+    p.rows = torch.tensor([0, 1, 2])
+    mean_len = (p.log_prior(c, 1).exp() * torch.cdist(c, p.cells)).sum(1)
+    assert mean_len[0] < mean_len[1] < mean_len[2]
+    p.rows = None  # eval budget (1.0) for every row
+    assert torch.allclose(p.log_prior(c, 1)[0], p.log_prior(c, 1)[2])
+    assert p.features(3, torch.tensor([0, 1, 2]))[:, 0].tolist() == pytest.approx([-0.6931, 0.0, 0.47], abs=1e-3)
+    p.rows = torch.tensor([0, 0, 2])
+    p.update_rows(1, p.usage(torch.full((3, 1024), 1 / 1024), c))  # uniform usage: too long for s=0.5
+    assert p.price_all[0, 0].abs().sum() > 0 and p.price_all[2, 0].abs().sum() > 0
+    assert p.price_all[1].abs().sum() == 0  # budget 1.0 had no rows
+
+
+def test_a_tiny_conditioned_run_trains_validates_and_round_trips(fake_cs18, tmp_path):
+    root, _ = fake_cs18
+    from canvit.harness.run import RunSettings, run
+    task = _TinyTask(_cfg(root, supervise="every", saccade_stats=True, eval_policies=("policy", "sample"), hit_bonus=1.0),
+                     rl=_rl(**{**PRIOR, "saccade_prior_lr": 0.1, "saccade_prior_scales": (0.5, 1.0), "saccade_prior_scale_eval": 1.0}))
+    run(task=task, spec=task.default_spec(), settings=RunSettings(
+        n_steps=2, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+        run_dir=tmp_path))
+    jp = task._joint
+    assert jp.prior.conditioned and jp.prior.rows is None or jp.prior.rows.shape[0] == 2
+    assert float(jp.prior.price_all.abs().sum()) > 0
+    sd = jp.state_dict()
+    old = jp.prior.price_all.clone()
+    jp.prior.price_all = torch.zeros_like(old)
+    jp.load_state_dict(sd)
+    assert torch.equal(jp.prior.price_all, old)

@@ -13,6 +13,7 @@ images stay free; only the average is held."""
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -37,8 +38,25 @@ def length_bin(d: Tensor, cell: float, starts: Tensor) -> Tensor:
     return torch.bucketize((d / cell).round(), starts, right=True) - 1
 
 
+def scaled_counts(fine: Tensor, s: float) -> Tensor:
+    """[T, fine bins] histogram of the lengths ``fine`` describes, multiplied by ``s`` (re-binned)."""
+    g = torch.zeros_like(fine)
+    for k in range(fine.shape[1]):
+        g[:, min(int(round(k * s)), fine.shape[1] - 1)] += fine[:, k]
+    return g
+
+
+PRIOR_FEATURES = 2
+"""Width of :meth:`SaccadePrior.features`: the FiLM cue of a budget-conditioned policy grows by this."""
+
+
 class SaccadePrior:
-    def __init__(self, *, vp_flat: Tensor, lr: float, device: torch.device, pooled: bool = False):
+    """``scales`` (conditioned): a FAMILY of priors, human lengths x s for each s, one price table per s. Each training
+    trial draws one s (``rows``, set by the task per batch), the policy sees log s on its FiLM cue; validation and deploy
+    use ``eval_index`` (rows None). Without ``scales``: one prior (the human one), as before."""
+
+    def __init__(self, *, vp_flat: Tensor, lr: float, device: torch.device, pooled: bool = False,
+                 scales: tuple[float, ...] = (), scale_eval: float = 1.0):
         self.cells = vp_flat[:, :2].float().to(device)  # [A, 2] (cy, cx)
         self.grid = int(round(self.cells.shape[0] ** 0.5))
         self.cell = 2.0 / self.grid
@@ -53,6 +71,42 @@ class SaccadePrior:
         self.h = h.float().to(device)  # [T, K] human share per saccade index and bin
         self.price = torch.zeros_like(self.h)
         self.lr = lr
+        self.scales = tuple(scales)
+        self.rows: Tensor | None = None  # conditioned: each trial's scale index [B] (training); None = eval_index
+        if self.scales:
+            assert scale_eval in self.scales, f"saccade_prior_scale_eval {scale_eval} not in {self.scales}"
+            self.eval_index = self.scales.index(scale_eval)
+            hs = [self._coarse(scaled_counts(fine, s), idx) for s in self.scales]
+            self.h_all = torch.stack(hs).to(device)  # [S, T, K]
+            self.price_all = torch.zeros_like(self.h_all)
+            self.log_s = torch.tensor([math.log(s) for s in self.scales], device=device)
+
+    @staticmethod
+    def _coarse(fine: Tensor, idx: Tensor) -> Tensor:
+        h = torch.zeros(fine.shape[0], len(BIN_STARTS), dtype=torch.float64).index_add_(1, idx, fine.double())
+        return ((h + 1e-4) / (h + 1e-4).sum(1, keepdim=True)).float()
+
+    @property
+    def conditioned(self) -> bool:
+        return bool(self.scales)
+
+    def _rows(self, b: int, rows: Tensor | None) -> Tensor:
+        rows = self.rows if rows is None else rows
+        if rows is None or rows.shape[0] != b:
+            return torch.full((b,), self.eval_index, dtype=torch.long, device=self.cells.device)
+        return rows
+
+    def features(self, b: int, rows: Tensor | None = None) -> Tensor:
+        """[B, PRIOR_FEATURES] FiLM features of each row's budget: log s and (log s)^2."""
+        ls = self.log_s[self._rows(b, rows)]
+        return torch.stack([ls, ls * ls], dim=-1)
+
+    def sample_rows(self, b: int, device: torch.device) -> Tensor:
+        return torch.randint(len(self.scales), (b,), device=device)
+
+    def shares(self, t: int, b: int, rows: Tensor | None = None) -> Tensor:
+        """[B, K] (conditioned) or [K]: the target share per length bin."""
+        return self.h_all[self._rows(b, rows), self.row(t)] if self.conditioned else self.h[self.row(t)]
 
     def row(self, t: int) -> int:
         return min(t - 1, self.h.shape[0] - 1)
@@ -66,7 +120,11 @@ class SaccadePrior:
         """[B, A] normalised log prior of the fixation that ends saccade ``t`` (1-based), starting at ``centres``."""
         b = self.bins(centres)
         n = torch.zeros(b.shape[0], self.h.shape[1], device=b.device).scatter_add_(1, b, torch.ones_like(b, dtype=torch.float32))
-        lp = (self.h[self.row(t)].log() - self.price[self.row(t)]) - n.clamp_min(1).log()
+        if self.conditioned:
+            r = self._rows(b.shape[0], None)
+            lp = (self.h_all[r, self.row(t)].log() - self.price_all[r, self.row(t)]) - n.clamp_min(1).log()
+        else:
+            lp = (self.h[self.row(t)].log() - self.price[self.row(t)]) - n.clamp_min(1).log()
         return torch.log_softmax(lp.gather(1, b), dim=1)
 
     @torch.no_grad()
@@ -74,6 +132,19 @@ class SaccadePrior:
         """[B, K] the policy's share per length bin, per row."""
         b = self.bins(centres)
         return torch.zeros(b.shape[0], self.h.shape[1], device=b.device).scatter_add_(1, b, probs.float())
+
+    @torch.no_grad()
+    def update_rows(self, t: int, usage: Tensor) -> None:
+        """One price step per budget from this batch's per-row usage [B, K] (conditioned) or its mean (not)."""
+        if not self.conditioned:
+            return self.update(t, usage.mean(0))
+        if self.lr <= 0:
+            return
+        r, rows = self.row(t), self._rows(usage.shape[0], None)
+        for s in rows.unique().tolist():
+            h = self.h_all[s, r]
+            p = self.price_all[s, r] + self.lr * ((usage[rows == s].mean(0) + 1e-3) / (h + 1e-3)).log()
+            self.price_all[s, r] = (p - (p * h).sum()).clamp(-12, 12)
 
     @torch.no_grad()
     def update(self, t: int, usage: Tensor) -> None:

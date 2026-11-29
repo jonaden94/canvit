@@ -174,6 +174,11 @@ class JointPolicyConfig:
     grids of 32x32 only, objective='pg'. ``none`` (default): every run unchanged."""
     saccade_prior_kl: float = 2.0
     """KL budget in nats on the reward-carrying trials: alpha grows while the mean KL is above it, decays below."""
+    saccade_prior_scales: tuple[float, ...] = ()
+    """Budget-conditioned prior: one prior per scale s (human lengths x s); each training trial draws one, the policy
+    sees log s on its FiLM cue (search), and one price table per s holds that budget's average. () = one human prior."""
+    saccade_prior_scale_eval: float = 1.0
+    """The budget used at validation / deploy (must be one of ``saccade_prior_scales``)."""
     saccade_prior_lr: float = 0.0
     """Step of the per-bin price that holds the AVERAGE length histogram at the human one (0 = no price)."""
     saccade_cost: Literal["none", "log"] = "none"

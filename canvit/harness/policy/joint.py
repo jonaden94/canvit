@@ -330,7 +330,7 @@ class JointPolicy:
             "log_alpha": None if self.log_alpha is None else self.log_alpha.detach().cpu(),
         }
         if self.prior is not None:
-            sd["saccade_price"] = self.prior.price.detach().cpu()
+            sd["saccade_price"] = (self.prior.price_all if self.prior.conditioned else self.prior.price).detach().cpu()
         if self.ema_abs:  # only reward_scale='ema_abs' has this state; absent key = historical sidecar
             sd["ema_abs"] = {d: v.detach().cpu() for d, v in self.ema_abs.items()}
         if self.critic is not None:  # SAC only; absent keys = historical sidecar
@@ -345,7 +345,10 @@ class JointPolicy:
             rn = self._norm(int(d))
             rn.mean, rn.sq, rn.count = mean.to(self.device), sq.to(self.device), count
         if sd.get("saccade_price") is not None and self.prior is not None:
-            self.prior.price = sd["saccade_price"].to(self.device)
+            if self.prior.conditioned:
+                self.prior.price_all = sd["saccade_price"].to(self.device)
+            else:
+                self.prior.price = sd["saccade_price"].to(self.device)
         if sd.get("log_alpha") is not None and self.log_alpha is not None:
             self.log_alpha = sd["log_alpha"].to(self.device)
         self.ema_abs = {int(d): v.to(self.device) for d, v in sd.get("ema_abs", {}).items()}
@@ -381,7 +384,8 @@ class JointPolicy:
         pg = -(target * taken)[sel].mean() if mask is None or bool(mask.any()) else taken.sum() * 0.0
         with torch.no_grad():
             use = prior.usage(logp.exp(), centres)
-            avg, h = use.mean(0), prior.h[prior.row(depth)]
+            avg, h = use.mean(0), prior.shares(depth, use.shape[0])
+            h = h.mean(0) if h.dim() == 2 else h
             self._prior_log.append({
                 "policy_entropy": -(logp.exp() * logp).sum(1)[sel].mean(), "kl_rewarded": kl[sel].mean(),
                 "kl_unrewarded": kl[~sel].mean() if bool((~sel).any()) else kl.sum() * 0,
@@ -389,8 +393,9 @@ class JointPolicy:
                 "len_mi": (avg.clamp_min(1e-9).log().neg() * avg).sum()
                           - (use.clamp_min(1e-9).log().neg() * use).sum(1).mean(),
                 "saccade_len": (logp.exp() * torch.cdist(centres.float(), prior.cells)).sum(1).mean(),
-                "price_max": prior.price[prior.row(depth)].abs().max()})
-            prior.update(depth, avg)
+                "price_max": (prior.price_all if prior.conditioned else prior.price)[..., prior.row(depth), :].abs().max()
+                if prior.conditioned else prior.price[prior.row(depth)].abs().max()})
+            prior.update_rows(depth, use)
             self._rollout_entropies.append(-kl[sel].mean().detach())
         return self.rl_weight * (pg + self._alpha(obj) * kl.mean())
 

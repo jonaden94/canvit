@@ -483,7 +483,8 @@ class SearchRunTask:
             return lambda t: core.head.policy_embedding(t, detach=self.cfg.detach_policy_embedding)
         return lambda t: jp.scorer.target_embed(t)
 
-    def _policy_cond(self, model, targets: Any, beta: Tensor | None = None) -> Tensor | None:
+    def _policy_cond(self, model, targets: Any, beta: Tensor | None = None,
+                     prior_rows: Tensor | None = None) -> Tensor | None:
         """The scorer's FiLM input for ``targets`` (class indices, or a ``prompt.Prompt``): the cue embedding,
         plus, for a beta-conditioned saccade cost, the features of each row's beta (None: the eval beta
         ``saccade_cost_beta_eval`` for every row). None: an unconditioned policy (prompt-cued,
@@ -494,6 +495,9 @@ class SearchRunTask:
         if embed is None:
             return None
         cue = embed(targets)
+        prior = self._joint.prior
+        if prior is not None and prior.conditioned:  # the budget of each row (None: the eval budget)
+            cue = torch.cat([cue, prior.features(cue.shape[0], prior_rows).to(cue.dtype)], dim=-1)
         sc = self._joint.saccade_cost
         if not sc.conditioned:
             return cue
@@ -554,6 +558,10 @@ class SearchRunTask:
         if jp is not None and jp.saccade_cost.conditioned:  # stage 2: one beta per trial
             beta = jp.saccade_cost.sample_beta(batch["present"].shape[0], device)
             policy_embed = lambda t: self._policy_cond(model, t, beta)  # noqa: E731
+        if jp is not None and jp.prior is not None and jp.prior.conditioned:  # one budget per trial
+            rows = jp.prior.sample_rows(batch["present"].shape[0], device)
+            jp.prior.rows = rows
+            policy_embed = lambda t: self._policy_cond(model, t, beta, prior_rows=rows)  # noqa: E731
         bound = BoundSearchTask(
             model=core, targets=targets,
             boxes=batch["boxes"].to(device), canvas_grid=self.canvas_grid(model), cfg=self.cfg,
@@ -904,6 +912,8 @@ class SearchRunTask:
         ``presence_acc`` (and ``found_mean``) per retina), and its figures under ``visualization/<retina>/``."""
         T = self.cfg.n_timesteps
         pct = percent_label(self.cfg.overlap_box_frac)
+        if joint is not None and getattr(joint, "prior", None) is not None:
+            joint.prior.rows = None  # validation: the eval budget for every trial
         policies = [p for p in self.cfg.eval_policies if p not in ("policy", "sample") or joint is not None]
         if not policies:
             raise ValueError(f"no fixation rule to validate: --cfg.eval-policies {self.cfg.eval_policies} without a "
