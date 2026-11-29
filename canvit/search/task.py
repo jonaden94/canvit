@@ -90,6 +90,18 @@ class BoundSearchTask:
             self.policy_cond = lambda: policy_embed(self.cue())
         if saccade_beta is not None:
             self.saccade_beta = saccade_beta
+        if cfg.hit_bonus > 0:
+            self.glimpse_bonus = self._hit_bonus
+            self._hit = torch.zeros_like(self.present)
+
+    def _hit_bonus(self, centres: Tensor, t: int) -> Tensor:
+        """[B] ``hit_bonus`` where fixation t (``centres`` (cy, cx)) first lands inside the target box."""
+        if t == 1:
+            self._hit = torch.zeros_like(self.present)
+        inside = inside_box(centres.flip(-1).float(), self.boxes.float())
+        new = inside & ~self._hit
+        self._hit = self._hit | inside
+        return self.cfg.hit_bonus * new.float()
 
     def cue(self):
         """The cue for one use: class indices, or the prompt encoded afresh (``prompt.PromptInputs``)."""

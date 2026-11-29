@@ -227,6 +227,9 @@ class SearchConfig:
     (gamma ``presence_focal_gamma``) or plain binary cross-entropy."""
     presence_focal_gamma: float = 2.0
     presence_weight: float = 0.75
+    hit_bonus: float = 0.0
+    """Added to the policy's raw per-glimpse reward when fixation t is inside the target box for the FIRST time in
+    the episode (target-present trials; COCO-Search18's task is to find AND fixate the target). 0 (default): off."""
     """Weight of the presence loss. 0.75 reproduces Haoze's focal alpha 0.75, which in his
     implementation scales every sample alike (it is not class balancing)."""
 

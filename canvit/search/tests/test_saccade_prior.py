@@ -109,3 +109,18 @@ def test_a_tiny_run_validates_with_statistics_and_restores_the_price(fake_cs18, 
     jp.prior.price = torch.zeros_like(old)
     jp.load_state_dict(sd)
     assert torch.equal(jp.prior.price, old)
+
+
+def test_hit_bonus_pays_once_per_episode_and_only_inside_the_box(fake_cs18):
+    from canvit.search.task import BoundSearchTask
+    root, _ = fake_cs18
+    cfg = _cfg(root, supervise="every", hit_bonus=0.5)
+    boxes = torch.tensor([[[-0.2, -0.2, 0.2, 0.2]], [[float("nan")] * 4]])
+    b = BoundSearchTask(model=None, targets=torch.tensor([0, 1]), boxes=boxes, canvas_grid=32, cfg=cfg)
+    inside, outside = torch.tensor([[0.0, 0.0], [0.0, 0.0]]), torch.tensor([[0.9, 0.9], [0.9, 0.9]])
+    assert b.glimpse_bonus(outside, 1).tolist() == [0.0, 0.0]
+    assert b.glimpse_bonus(inside, 2).tolist() == [0.5, 0.0]  # absent trial never paid
+    assert b.glimpse_bonus(inside, 3).tolist() == [0.0, 0.0]  # once per episode
+    assert b.glimpse_bonus(inside, 1).tolist() == [0.5, 0.0]  # a new episode resets
+    assert not hasattr(BoundSearchTask(model=None, targets=torch.tensor([0, 1]), boxes=boxes, canvas_grid=32,
+                                       cfg=_cfg(root, supervise="every")), "glimpse_bonus")

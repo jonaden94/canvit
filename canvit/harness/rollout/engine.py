@@ -464,6 +464,9 @@ def run_rollout(
                 assert joint is not None and prev_pi_loss is not None and aux is not None
                 cur_pi = task.per_image_loss(gout.readout).detach()
                 reward = joint.inline_reward(prev_pi_loss, cur_pi)
+                bonus_fn = getattr(task, "glimpse_bonus", None)  # optional task bonus on the raw reward (search hit)
+                if bonus_fn is not None:
+                    reward = reward + bonus_fn(vp.centers.detach(), t)
                 extra_kw = {}
                 if joint.extra_candidates > 0:  # dense QReg: K more cells glimpsed from the SAME state
                     e_idx, e_rew = _extra_candidate_rewards(
