@@ -89,11 +89,30 @@ START, so 204,800 comes with the next job):
 * reViT ≥ bViT on the cos metrics from ~100k on (+0.008 scene, +0.032 cls at 197k).
 * top-1 is on 256 images (SE ≈ 3 points at 45 %), so bViT vs reViT top-1 is within noise.
   The cos metrics are the reliable ones.
-* reViT did not collapse: train/recurrence/w_cos_max 0.40 (25k) → 0.16 (204k), and
-  gate_max 0.25 → 0.98 (each depth picks ~one expert).
+* reViT did not collapse: train/recurrence/w_cos_max 0.40 (25k) → 0.16 (204k).
+  CORRECTED 2026-12-01: an earlier version read gate_max 0.98 as "each depth picks ~one
+  expert". gate_max is the single max over ALL steps. The gates read from the checkpoints
+  are near one-hot only at the last steps and soft mixtures in between (s0 per-step max at
+  204,800: .79 .69 .55 .40 .30 .33 .34 .53 .73 .88 .95 .98; mean normalized entropy 0.66,
+  s1 0.72, s2 0.71).
 * 204,800 steps × batch 64 = 13.1 M samples ≈ 1 pass over IN21k (13.15 M). Only ~105k
   steps at peak lr (warmup 100k, then constant). exp32 continues to 1.43 M.
 
-Follow-ups submitted 2026-11-25: s0 of both arms continued to 409,600 (jobs 17551441,
-17551444); seeds 1 and 2 of both arms to 204,800 (17551442/3, 17551445/6). The ViT
-baseline still has one seed only.
+## exp48, 3 seeds, 2026-12-01
+
+Val at 196,608, mean ± sd over seeds 0/1/2 (ViT: exp32-uniform16, one seed):
+
+| | scene_cos_raw | cls_cos_raw | top1 t0 | top1 t9 |
+|---|---:|---:|---:|---:|
+| ViT | 0.877 | 0.725 | 59.0 | 65.2 |
+| bViT | 0.829 ± 0.001 | 0.559 ± 0.004 | 37.0 ± 0.6 | 41.5 ± 2.0 |
+| reViT E=4 | 0.837 ± 0.000 | 0.587 ± 0.003 | 39.7 ± 1.2 | 44.5 ± 1.4 |
+
+Seed 0 at 401,408: scene_cos ViT 0.896 / bViT 0.843 / reViT 0.856; cls_cos 0.784 / 0.609 /
+0.651; top1 t9 73.4 / 48.0 / 50.8. ViT at 1,425,408 (its last val): 0.919, 0.853, 76.6.
+All seeds share the same 256 val images, so the sd does not include val-sample noise.
+
+Submitted 2026-12-01 to 1,433,600 = exp32-uniform16's last checkpoint (last val on both
+sides is 1,425,408; exp32 never ran its LR-drop phase): bvit s0/1/2 = 17713011/2/3, revit
+s0/1/2 = 17713014/5/6. The IN21k workspace u25995-inet21k-feat2 expires 2026-12-21 with no
+extensions left.
