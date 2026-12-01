@@ -121,8 +121,13 @@ class BoundSearchTask:
     @torch.no_grad()
     def p_correct(self, readout: Tensor) -> Tensor:
         """[B] the task head's probability of the correct present/absent answer (``presence_reward``)."""
+        return torch.sigmoid(self.logit_correct(readout))
+
+    @torch.no_grad()
+    def logit_correct(self, readout: Tensor) -> Tensor:
+        """[B] the logit of :meth:`p_correct` (``presence_reward_form='logit'``)."""
         pres = self.model.search_head(readout.float(), self.cue())[1]
-        return torch.sigmoid(torch.where(self.present, pres.float(), -pres.float()))
+        return torch.where(self.present, pres.float(), -pres.float())
 
     def step_loss(self, readout: Tensor) -> TaskLoss:
         heat, pres = self.model.search_head(readout.float(), self.cue())

@@ -43,6 +43,8 @@ def test_p_correct_is_the_probability_of_the_right_answer(fake_cs18):
     p = torch.sigmoid(model.head(readout, targets)[1])
     got = bound.p_correct(readout)
     assert torch.allclose(got, torch.stack([p[0], 1 - p[1]])) and not got.requires_grad
+    lg = bound.logit_correct(readout)
+    assert torch.allclose(lg, torch.logit(got.double()).float(), atol=1e-4) and not lg.requires_grad
 
 
 def test_add_averages_the_two_standardised_rewards_per_group(fake_cs18):
@@ -88,11 +90,12 @@ def test_absent_trials_get_a_policy_gradient_only_with_the_presence_reward(fake_
 
 
 @pytest.mark.parametrize("mode", ["only", "add"])
-def test_trains_end_to_end_with_the_measured_probability_changes(fake_cs18, mode, monkeypatch):
+@pytest.mark.parametrize("form, fn", [("p", "p_correct"), ("logit", "logit_correct")])
+def test_trains_end_to_end_with_the_measured_changes(fake_cs18, mode, form, fn, monkeypatch):
     ps, deltas = [], []
-    orig_p = BoundSearchTask.p_correct
-    monkeypatch.setattr(BoundSearchTask, "p_correct", lambda self, r: ps.append(orig_p(self, r)) or ps[-1])
-    task = _TinyTask(_cfg(fake_cs18[0], supervise="every"), rl=_rl(**KW, presence_reward=mode))
+    orig_p = getattr(BoundSearchTask, fn)
+    monkeypatch.setattr(BoundSearchTask, fn, lambda self, r: ps.append(orig_p(self, r)) or ps[-1])
+    task = _TinyTask(_cfg(fake_cs18[0], supervise="every"), rl=_rl(**KW, presence_reward=mode, presence_reward_form=form))
     orig_build = task.build_policy
 
     def build(*a, **k):
@@ -128,6 +131,7 @@ def test_checkpoint_round_trip_and_off_by_default(fake_cs18):
       "entropy_update": "per_glimpse"}, "objective='pg'"),
     ({"reward": "terminal"}, "per-glimpse"),
     ({"reward_center": "batch_mean", "reward_scale": "batch_std"}, "running_mean"),
+    ({"presence_reward": "none", "presence_reward_form": "logit"}, "presence_reward_form"),
     ({"saccade_cost": "log", "saccade_cost_weight": 0.1}, "saccade cost"),
 ])
 def test_incoherent_combinations_are_refused(fake_cs18, kw, match):

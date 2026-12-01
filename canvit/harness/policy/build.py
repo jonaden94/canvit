@@ -125,6 +125,8 @@ def build_policy(
     # Reward kind + centring + scaling; refuses what the objective cannot honour.
     reward = resolve_reward(objective=obj, reward=rl.reward, center=rl.reward_center, scale=rl.reward_scale)
 
+    if rl.presence_reward_form != "p" and rl.presence_reward == "none":
+        raise ValueError("presence_reward_form needs presence_reward='only' or 'add'")
     if rl.presence_reward != "none":
         if not isinstance(obj, PG) or (reward.center, reward.scale) != ("running_mean", "running_std") \
                 or reward.kind == "terminal":
@@ -306,6 +308,7 @@ def build_policy(
         target_momentum=rl.target_momentum, device=device,
         prime_target=rl.prime_on_policy, prime_warmup=rl.policy_warmup_steps,
         reward=reward, saccade_cost=saccade_cost, presence_reward=rl.presence_reward,
+        presence_reward_form=rl.presence_reward_form,
     )
     if isinstance(obj, PG) and obj.entropy_target is not None:
         alpha0 = obj.entropy_bonus if obj.alpha_init is None else obj.alpha_init

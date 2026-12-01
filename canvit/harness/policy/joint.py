@@ -161,6 +161,7 @@ class JointPolicy:
     """Optional per-saccade cost (PG, QReg; not VPG). The default is off."""
     presence_reward: Literal["none", "only", "add"] = "none"
     """``JointPolicyConfig.presence_reward`` (search, PG). The default is off."""
+    presence_reward_form: Literal["p", "logit"] = "p"
     running_presence: dict[tuple[int, str], RunningNorm] = field(default_factory=dict)  # (depth, group)
     _rollout_presence: list = field(default_factory=list)  # this rollout's per-glimpse reward statistics (logging)
     _rollout_saccades: list = field(default_factory=list)  # inline path: this rollout's (mean len, mean cost)

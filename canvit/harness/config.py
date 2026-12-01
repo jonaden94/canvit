@@ -166,6 +166,9 @@ class JointPolicyConfig:
     (z(delta p) + z(heatmap reward)) / sqrt(2), absent trials z(delta p); the heatmap reward is ``reward``
     (``fractional`` / ``difference``), standardised over the present trials. ``none``: the historical
     heatmap reward on the present trials only."""
+    presence_reward_form: Literal["p", "logit"] = "p"
+    """What ``presence_reward`` measures the change of: ``p`` = p(correct answer); ``logit`` = its logit
+    log p - log(1 - p), which does not flatten near p = 1. Same ranking of the fixations within a trial."""
 
     # Optional per-saccade cost (objective='pg' with any reward, 'qreg'; refused for 'vpg').
     # d = Euclidean distance between consecutive glimpse centres in [-1, 1] units (scene width 2;

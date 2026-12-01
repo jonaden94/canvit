@@ -5,6 +5,7 @@
 # efference copy, no saccade cost); ONLY the policy's reward differs. Conditions:
 #   exp43 pg-s1..3 (exists, the baseline, not rerun): fractional heatmap-KL drop, target-present trials only
 #   diff      plain heatmap-KL drop (L_{t-1} - L_t), target-present trials only: the effect of the reward form alone
+#   diff-pres-logit  diff-pres with the change of the LOGIT of p(correct answer) instead of p (added 2026-12-01)
 #   pres      delta p(correct present/absent answer) on ALL trials, no heatmap reward: what presence alone does
 #   diff-pres both: present trials (z(delta p) + z(KL drop)) / sqrt(2), absent trials z(delta p)
 # z = running mean/std per saccade, separately for the heatmap reward, delta p on present and on absent trials.
@@ -12,7 +13,7 @@
 set -euo pipefail
 
 # === ESSENTIALS ===
-ARM="${ARM:?ARM=diff|pres|diff-pres}"
+ARM="${ARM:?ARM=diff|pres|diff-pres|diff-pres-logit}"
 SEED="${SEED:?SEED}"
 ENT=4.0
 RUN_GROUP=jon_exp47_search_presence_reward
@@ -54,6 +55,7 @@ case "$ARM" in
   diff)      REWARD="--rl.reward difference" ;;
   pres)      REWARD="--rl.reward difference --rl.presence-reward only" ;;
   diff-pres) REWARD="--rl.reward difference --rl.presence-reward add" ;;
+  diff-pres-logit) REWARD="--rl.reward difference --rl.presence-reward add --rl.presence-reward-form logit" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 EXTRA_ARGS="$AUG $POLICY $PG $REWARD"
