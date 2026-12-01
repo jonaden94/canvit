@@ -95,6 +95,11 @@ class PolicySelector:
     byte-identical to before, no extra state."""
     efcopy_sigma: float | None = None
     """The bump's sigma in scene units ([-1, 1]); None = one policy-grid cell (2 / grid)."""
+    efcopy_form: str = "bump"
+    """``bump`` or ``eccentricity`` (``core.policy.features.eccentricity_map``)."""
+    efcopy_scale: float = 1.0
+    """``eccentricity`` only: the map is divided by this (an inference-time zoom of the gaze-centred map; 1.0 = as
+    trained)."""
     prior: object | None = None
     """A ``harness.policy.saccade_prior.SaccadePrior``: its log prior (from the current fixation) is added to the
     scores and stashed as ``last_aux['log_prior']`` / ``['centres']``. None (default): unchanged."""
@@ -118,10 +123,13 @@ class PolicySelector:
         teacher-forced evaluation) must go through this, so the input is the selector's own."""
         if not self.efference_copy:
             return feats
-        from canvit.core.policy.features import efference_copy_map
+        from canvit.core.policy.features import eccentricity_map, efference_copy_map
         grid = feats.shape[-1]
         if centres is None:
             centres = torch.zeros(feats.shape[0], 2, device=feats.device)
+        if self.efcopy_form == "eccentricity":
+            ecc = eccentricity_map(centres.to(feats.device), grid) / self.efcopy_scale
+            return torch.cat([feats, ecc.to(feats.dtype)], dim=1)
         sigma = self.efcopy_sigma if self.efcopy_sigma is not None else 2.0 / grid
         return torch.cat([feats, efference_copy_map(centres.to(feats.device), grid, sigma).to(feats.dtype)], dim=1)
 
@@ -163,11 +171,16 @@ class PolicySelector:
             scores = self.net(feats.float()).reshape(batch_size, -1)  # type: ignore[operator]
         else:
             scores = self.net(feats.float(), cond=cond).reshape(batch_size, -1)  # type: ignore[operator]
+        rb = getattr(self.net, "retino_bias", None)
+        if rb is not None:  # the learned gaze-centred bias field (part of the scorer)
+            c = self._last_centres if self._last_centres is not None else torch.zeros(batch_size, 2, device=scores.device)
+            scores = scores + rb(self.vp_flat[:, :2].to(scores.device), c.to(scores.device), t)
         log_prior = None
         if self.prior is not None:
             assert not self.select_bn_eval and self._last_centres is not None
             log_prior = self.prior.log_prior(self._last_centres, t)  # type: ignore[attr-defined]
-            scores = scores + log_prior
+            if self.prior.mode == "output":  # type: ignore[attr-defined]  # 'loss': the prior is training-only
+                scores = scores + log_prior
         if self.select_bn_eval:
             # Mode (b): SELECT under eval-mode BN (running stats), keeping `scores` — the
             # train-mode forward — for the loss. See the field docstring.
@@ -196,7 +209,7 @@ class PolicySelector:
         if self.prior is not None:
             self.last_aux |= {"log_prior": log_prior, "centres": self._last_centres}
         acts = self.vp_flat[idx]
-        if self.efference_copy or self.prior is not None:
+        if self.efference_copy or self.prior is not None or rb is not None:
             self._last_centres = acts[:, :2].detach()
         scales = acts[:, 2].contiguous()
         if self.fallback.is_foveated:

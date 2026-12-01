@@ -51,12 +51,16 @@ PRIOR_FEATURES = 2
 
 
 class SaccadePrior:
-    """``scales`` (conditioned): a FAMILY of priors, human lengths x s for each s, one price table per s. Each training
+    """``mode='loss'`` (exp46): the prior is not added to the scores; :meth:`hist_penalty` holds the batch-average
+    length histogram at the human one through the network's own weights (training only).
+
+    ``scales`` (conditioned): a FAMILY of priors, human lengths x s for each s, one price table per s. Each training
     trial draws one s (``rows``, set by the task per batch), the policy sees log s on its FiLM cue; validation and deploy
     use ``eval_index`` (rows None). Without ``scales``: one prior (the human one), as before."""
 
     def __init__(self, *, vp_flat: Tensor, lr: float, device: torch.device, pooled: bool = False,
-                 scales: tuple[float, ...] = (), scale_eval: float = 1.0):
+                 scales: tuple[float, ...] = (), scale_eval: float = 1.0, mode: str = "output", reg: str = "kl",
+                 hist_kl: float = 0.01, hist_lr: float = 1.0, hist_lambda0: float = 0.0, hist_ema: float = 0.0):
         self.cells = vp_flat[:, :2].float().to(device)  # [A, 2] (cy, cx)
         self.grid = int(round(self.cells.shape[0] ** 0.5))
         self.cell = 2.0 / self.grid
@@ -71,6 +75,8 @@ class SaccadePrior:
         self.h = h.float().to(device)  # [T, K] human share per saccade index and bin
         self.price = torch.zeros_like(self.h)
         self.lr = lr
+        self.mode, self.reg, self.hist_kl, self.hist_lr = mode, reg, hist_kl, hist_lr
+        self.hist_ema, self._hist_lambda0 = hist_ema, float(hist_lambda0)  # 'loss' mode: lambda_t per saccade index
         self.scales = tuple(scales)
         self.rows: Tensor | None = None  # conditioned: each trial's scale index [B] (training); None = eval_index
         if self.scales:
@@ -80,6 +86,10 @@ class SaccadePrior:
             self.h_all = torch.stack(hs).to(device)  # [S, T, K]
             self.price_all = torch.zeros_like(self.h_all)
             self.log_s = torch.tensor([math.log(s) for s in self.scales], device=device)
+        # 'loss' mode: lambda per (budget, saccade index) and the running average histograms (hist_ema > 0)
+        target = self.h_all if self.scales else self.h[None]
+        self.hist_lambda = torch.full(target.shape[:2], self._hist_lambda0, device=device)
+        self.hist_avg = target.clone()
 
     @staticmethod
     def _coarse(fine: Tensor, idx: Tensor) -> Tensor:
@@ -154,3 +164,41 @@ class SaccadePrior:
         r = self.row(t)
         p = self.price[r] + self.lr * ((usage + 1e-3) / (self.h[r] + 1e-3)).log()
         self.price[r] = (p - (p * self.h[r]).sum()).clamp(-12, 12)
+
+    def hist_penalty(self, probs: Tensor, centres: Tensor, t: int) -> tuple[Tensor, Tensor, Tensor]:
+        """``loss`` mode: (penalty with grad, KL per group [G] detached, group ids [G]) for the policy's ``probs``
+        [B, A] from ``centres`` [B, 2] at saccade ``t``. A group = the trials of one budget (conditioned) or all
+        trials. Per group, avg = the mean of its trials' mass per length bin; penalty = lambda * KL(avg || target)
+        (``hist_ema`` 0), or lambda * sum_k g_k avg_k with g = log(running avg / target) (the gradient of the running
+        KL with respect to this batch), weighted by the group's share of the batch. Either way the gradient on a
+        trial's scores is lambda / B * pi(a) * (g(bin a) - E_pi g): exp45's price, but paid into the weights."""
+        b = self.bins(centres)
+        use = torch.zeros(b.shape[0], self.h.shape[1], device=b.device, dtype=probs.dtype).scatter_add(1, b, probs)
+        r = self.row(t)
+        rows = self._rows(b.shape[0], None) if self.conditioned else torch.zeros(b.shape[0], dtype=torch.long, device=b.device)
+        groups = rows.unique()
+        pen, kls = use.sum() * 0.0, []
+        for gi in groups.tolist():
+            m = rows == gi
+            avg = use[m].mean(0).clamp_min(1e-8)
+            h = self.h_all[gi, r] if self.conditioned else self.h[r]
+            lam = float(self.hist_lambda[gi, r])  # a number: hist_step edits lambda in place
+            w = m.float().mean()
+            if self.hist_ema <= 0:
+                kl = (avg * (avg / h).log()).sum()
+                pen = pen + w * lam * kl
+                kls.append(kl.detach())
+                continue
+            with torch.no_grad():
+                self.hist_avg[gi, r] = self.hist_ema * self.hist_avg[gi, r] + (1 - self.hist_ema) * avg.detach()
+                run = self.hist_avg[gi, r].clamp_min(1e-8)
+                g = (run / h).log()
+            pen = pen + w * lam * (g * avg).sum()
+            kls.append((run * g).sum())
+        return pen, torch.stack(kls), groups
+
+    @torch.no_grad()
+    def hist_step(self, t: int, kl: Tensor, groups: Tensor) -> None:
+        """Dual ascent on lambda per group: up while its KL is above the budget, down below."""
+        r = self.row(t)
+        self.hist_lambda[groups, r] = (self.hist_lambda[groups, r] + self.hist_lr * (kl - self.hist_kl)).clamp(0.0, 1000.0)

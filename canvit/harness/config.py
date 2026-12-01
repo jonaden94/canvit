@@ -181,6 +181,32 @@ class JointPolicyConfig:
     """The budget used at validation / deploy (must be one of ``saccade_prior_scales``)."""
     saccade_prior_lr: float = 0.0
     """Step of the per-bin price that holds the AVERAGE length histogram at the human one (0 = no price)."""
+    saccade_prior_mode: Literal["output", "loss"] = "output"
+    """``output`` (exp45): the log prior (and price) is added to the scores. ``loss``: the prior enters ONLY the
+    training loss; the scorer's own scores choose the fixation, in training and at inference. The average length
+    histogram of the batch is then held at the human one by a differentiable penalty lambda_t * KL(avg || human)
+    per saccade index, lambda_t by dual ascent (``saccade_hist_kl``, ``saccade_hist_lr``)."""
+    saccade_prior_reg: Literal["kl", "entropy"] = "kl"
+    """``loss`` mode, the per-trial regulariser: KL(policy || prior) with budget ``saccade_prior_kl`` (as exp45), or
+    the plain entropy target of PG (``entropy_target``)."""
+    saccade_hist_kl: float = 0.01
+    """``loss`` mode: the budget (nats) of KL(batch-average length histogram || human) per saccade index."""
+    saccade_hist_lr: float = 1.0
+    """``loss`` mode: step of lambda_t (lambda_t += lr * (KL - budget), clamped to [0, 1000])."""
+    saccade_hist_ema: float = 0.0
+    """``loss`` mode: momentum of a running average of the batch histograms. 0: the penalty is KL(batch avg || human),
+    whose finite-batch noise (about (K-1)/2B nats for sharp trials) penalises sharp policies. > 0: the per-bin gradient
+    is log(running avg / human) applied to the batch's mass (the gradient of KL(running avg || human) w.r.t. this
+    batch), and lambda's dual step reads the running KL."""
+    saccade_hist_lambda0: float = 0.0
+    """``loss`` mode: the initial lambda_t (with ``saccade_hist_lr`` 0: a fixed penalty weight)."""
+    retino_bias: bool = False
+    """A learned gaze-centred bias field added to the fixation scores (``harness/policy/retino_bias.py``): one weight
+    map per saccade index over the offset from the current fixation, trained with the policy. Needs a fixation grid and
+    the current fixation (efference_copy or a saccade_prior). Off (default): unchanged."""
+    efcopy_form: Literal["bump", "eccentricity"] = "bump"
+    """The efference copy's map: ``bump`` (a Gaussian at the current fixation) or ``eccentricity`` (each cell's
+    distance from the current fixation, i.e. the map in gaze-centred coordinates)."""
     saccade_cost: Literal["none", "log"] = "none"
     """``log``: c(d) = log(1 + d / r), r = ``saccade_cost_r`` (default: half a policy-grid cell) — the
     form that fits human saccade lengths best post hoc; with a large r it is linear in d (the

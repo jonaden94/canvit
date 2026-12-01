@@ -331,6 +331,8 @@ class JointPolicy:
         }
         if self.prior is not None:
             sd["saccade_price"] = (self.prior.price_all if self.prior.conditioned else self.prior.price).detach().cpu()
+            sd["saccade_hist_lambda"] = self.prior.hist_lambda.detach().cpu()
+            sd["saccade_hist_avg"] = self.prior.hist_avg.detach().cpu()
         if self.ema_abs:  # only reward_scale='ema_abs' has this state; absent key = historical sidecar
             sd["ema_abs"] = {d: v.detach().cpu() for d, v in self.ema_abs.items()}
         if self.critic is not None:  # SAC only; absent keys = historical sidecar
@@ -349,6 +351,10 @@ class JointPolicy:
                 self.prior.price_all = sd["saccade_price"].to(self.device)
             else:
                 self.prior.price = sd["saccade_price"].to(self.device)
+        if sd.get("saccade_hist_lambda") is not None and self.prior is not None:
+            self.prior.hist_lambda = sd["saccade_hist_lambda"].to(self.device)
+            if sd.get("saccade_hist_avg") is not None:
+                self.prior.hist_avg = sd["saccade_hist_avg"].to(self.device)
         if sd.get("log_alpha") is not None and self.log_alpha is not None:
             self.log_alpha = sd["log_alpha"].to(self.device)
         self.ema_abs = {int(d): v.to(self.device) for d, v in sd.get("ema_abs", {}).items()}
@@ -379,6 +385,9 @@ class JointPolicy:
         target = self._standardize(depth, reward, mask)
         logp = torch.log_softmax(scores.float(), dim=1)
         kl = (logp.exp() * (logp - log_prior)).sum(dim=1)
+        if prior.mode == "loss":
+            return self._prior_loss_inside(depth=depth, logp=logp, kl=kl, target=target, flat_idx=flat_idx,
+                                           mask=mask, centres=centres)
         sel = torch.ones_like(kl, dtype=torch.bool) if mask is None or not bool(mask.any()) else mask
         taken = logp.gather(1, flat_idx[:, None]).squeeze(1)
         pg = -(target * taken)[sel].mean() if mask is None or bool(mask.any()) else taken.sum() * 0.0
@@ -398,6 +407,33 @@ class JointPolicy:
             prior.update_rows(depth, use)
             self._rollout_entropies.append(-kl[sel].mean().detach())
         return self.rl_weight * (pg + self._alpha(obj) * kl.mean())
+
+    def _prior_loss_inside(self, *, depth: int, logp: Tensor, kl: Tensor, target: Tensor, flat_idx: Tensor,
+                           mask: Tensor | None, centres: Tensor) -> Tensor:
+        """``saccade_prior_mode='loss'`` (exp46): the scores are the bare network's. PG on the rewarded rows +
+        alpha * (KL to the prior, or minus the entropy) + lambda_t * KL(batch-average length histogram || human)."""
+        obj, prior = self.objective, self.prior
+        p = logp.exp()
+        ent = -(p * logp).sum(1)
+        sel = torch.ones_like(kl, dtype=torch.bool) if mask is None or not bool(mask.any()) else mask
+        taken = logp.gather(1, flat_idx[:, None]).squeeze(1)
+        pg = -(target * taken)[sel].mean() if mask is None or bool(mask.any()) else taken.sum() * 0.0
+        reg = kl.mean() if prior.reg == "kl" else -ent.mean()
+        pen, hkl, hgroups = prior.hist_penalty(p, centres, depth)
+        with torch.no_grad():
+            use = prior.usage(p, centres)
+            avg = use.mean(0)
+            self._prior_log.append({
+                "policy_entropy": ent[sel].mean(), "kl_rewarded": kl[sel].mean(),
+                "kl_unrewarded": kl[~sel].mean() if bool((~sel).any()) else kl.sum() * 0,
+                "len_kl_human": hkl.mean(),
+                "len_mi": (avg.clamp_min(1e-9).log().neg() * avg).sum()
+                          - (use.clamp_min(1e-9).log().neg() * use).sum(1).mean(),
+                "saccade_len": (p * torch.cdist(centres.float(), prior.cells)).sum(1).mean(),
+                "hist_lambda": prior.hist_lambda[:, prior.row(depth)].mean()})
+            prior.hist_step(depth, hkl, hgroups)
+            self._rollout_entropies.append(-kl[sel].mean().detach() if prior.reg == "kl" else ent.mean().detach())
+        return self.rl_weight * (pg + self._alpha(obj) * reg + pen)
 
     @property
     def defers_credit(self) -> bool:
@@ -462,7 +498,7 @@ class JointPolicy:
         if self._rollout_entropies and not isinstance(self.objective, SAC):
             obj = self.objective
             assert isinstance(obj, PG)
-            if self.prior is not None:  # the rollout values are -KL: alpha grows while the KL is above its budget
+            if self.prior is not None and self.prior.reg == "kl":  # the rollout values are -KL: alpha grows while the KL is above its budget
                 entropy_floor_step(log_alpha=self.log_alpha, entropy=torch.stack(self._rollout_entropies).mean(),
                                    target=-self.kl_target, alpha_lr=obj.alpha_lr,
                                    alpha_min=obj.entropy_bonus if obj.alpha_min is None else obj.alpha_min,

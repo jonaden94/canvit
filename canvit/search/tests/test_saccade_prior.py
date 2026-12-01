@@ -158,3 +158,156 @@ def test_a_tiny_conditioned_run_trains_validates_and_round_trips(fake_cs18, tmp_
     jp.prior.price_all = torch.zeros_like(old)
     jp.load_state_dict(sd)
     assert torch.equal(jp.prior.price_all, old)
+
+
+def test_the_histogram_penalty_alone_pulls_free_scores_to_the_human_average():
+    """exp46 ``loss`` mode: gradient descent on lambda * KL(avg || human) moves scores (standing in for the network's
+    weights) from long saccades everywhere to the human length average, lambda by its dual step."""
+    p = SaccadePrior(vp_flat=fixation_candidates(32).reshape(-1, 3), lr=0.0, device=torch.device("cpu"), mode="loss",
+                     hist_kl=0.005, hist_lr=1.0)
+    c = p.cells[torch.randint(1024, (16,), generator=torch.Generator().manual_seed(0))]
+    s = (4.0 * torch.cdist(c, p.cells)).requires_grad_()
+    opt = torch.optim.Adam([s], lr=0.05)  # (plain SGD with a large step saturates the rows and stalls)
+    _, kl0, _ = p.hist_penalty(torch.softmax(s, 1), c, 1)
+    for _ in range(300):
+        pen, kl, g = p.hist_penalty(torch.softmax(s, 1), c, 1)
+        opt.zero_grad()
+        pen.backward()
+        opt.step()
+        p.hist_step(1, kl, g)
+    assert float(kl0) > 0.5 and float(kl) < 0.01
+    assert p.hist_lambda[0, 0] > 0 and p.hist_lambda[0, 1:].abs().sum() == 0
+
+
+def test_loss_mode_scores_are_the_bare_network_and_the_lambda_round_trips(fake_cs18, tmp_path, monkeypatch):
+    root, _ = fake_cs18
+    from canvit.harness.run import RunSettings, run
+    from canvit.harness.rollout.selector import PolicySelector
+    bare, select = {}, PolicySelector.select
+
+    def spy(self, **kw):  # the scores the fixation is drawn from minus the scorer's own output, per glimpse
+        raw = {}
+        h = self.net.register_forward_hook(lambda m, a, out: raw.update(x=out.detach().flatten(1)))
+        r = select(self, **kw)
+        h.remove()
+        if raw:
+            bare.setdefault(key[0], []).append(float((self.last_aux["scores"].detach() - raw["x"]).abs().max()))
+        return r
+
+    monkeypatch.setattr(PolicySelector, "select", spy)
+    key = ["output"]  # positive control: exp45's output prior must differ from the scorer's output
+    ctl = _TinyTask(_cfg(root, supervise="every"), rl=_rl(**PRIOR))
+    run(task=ctl, spec=ctl.default_spec(), settings=RunSettings(
+        n_steps=1, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+        run_dir=tmp_path / "ctl"))
+    assert bare["output"] and min(bare["output"]) > 0.1
+    for reg in ("kl", "entropy"):
+        key[0] = reg
+        task = _TinyTask(_cfg(root, supervise="every", saccade_stats=True, eval_policies=("policy", "sample")),
+                         rl=_rl(**{**PRIOR, "saccade_prior_mode": "loss", "saccade_prior_reg": reg,
+                                   "efcopy_form": "eccentricity"}))
+        run(task=task, spec=task.default_spec(), settings=RunSettings(
+            n_steps=2, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+            run_dir=tmp_path / reg))
+        jp = task._joint
+        assert float(jp.prior.hist_lambda.abs().sum()) > 0
+        assert bare[reg] and max(bare[reg]) == 0.0, "loss mode adds something to the scorer's output"
+        sd = jp.state_dict()
+        old = jp.prior.hist_lambda.clone()
+        jp.prior.hist_lambda = torch.zeros_like(old)
+        jp.load_state_dict(sd)
+        assert torch.equal(jp.prior.hist_lambda, old)
+    with pytest.raises(ValueError):
+        _joint(root, saccade_prior_mode="loss", saccade_prior_lr=0.1)
+
+
+def test_eccentricity_map_is_the_distance_from_the_fixation():
+    from canvit.core.policy.features import eccentricity_map
+    m = eccentricity_map(torch.tensor([[-1.0, -1.0]]), 32)[0, 0]
+    assert m.shape == (32, 32) and m[0, 0] < 0.03 and abs(float(m[-1, -1]) - (2 - 1 / 32) / 2) < 1e-5
+
+
+def test_with_a_running_average_sharp_trials_that_match_on_average_are_not_penalised():
+    """64 one-hot trials whose lengths follow the human shares only ON AVERAGE: the batch KL sits at its finite-sample
+    noise floor (far above a 0.01 budget), the running KL is small, and the running gradient is ~0."""
+    p = SaccadePrior(vp_flat=fixation_candidates(32).reshape(-1, 3), lr=0.0, device=torch.device("cpu"), mode="loss",
+                     hist_ema=0.98, hist_lambda0=1.0)
+    c = torch.zeros(64, 2)
+    b = p.bins(c)[0]
+    gen = torch.Generator().manual_seed(0)
+    batch_kl, last = [], None
+    for _ in range(300):
+        k = torch.multinomial(p.h[0], 64, replacement=True, generator=gen)  # a human length per trial
+        cell = torch.stack([torch.nonzero(b == kk)[0, 0] if (b == kk).any() else torch.tensor(0) for kk in k])
+        probs = torch.nn.functional.one_hot(cell, 1024).float().requires_grad_()
+        avg = p.usage(probs.detach(), c).mean(0).clamp_min(1e-8)
+        batch_kl.append(float((avg * (avg / p.h[0]).log()).sum()))
+        pen, last, _ = p.hist_penalty(probs, c, 1)
+    assert sum(batch_kl) / len(batch_kl) > 0.04 and float(last) < 0.02
+
+
+def test_a_conditioned_loss_mode_holds_each_budget_at_its_own_lengths(fake_cs18, tmp_path):
+    """Budget family in ``loss`` mode: one lambda and running histogram per budget; scores pushed by the penalty alone
+    give the s = 0.5 trials shorter saccades than the s = 1.4 trials; a tiny run trains, validates and round-trips."""
+    p = SaccadePrior(vp_flat=fixation_candidates(32).reshape(-1, 3), lr=0.0, device=torch.device("cpu"), mode="loss",
+                     scales=(0.5, 1.4), scale_eval=1.4, hist_ema=0.9, hist_lr=1.0)
+    gen = torch.Generator().manual_seed(0)
+    c = p.cells[torch.randint(1024, (32,), generator=gen)]
+    p.rows = torch.arange(32) % 2
+    s = torch.zeros(32, 1024, requires_grad=True)
+    opt = torch.optim.Adam([s], lr=0.05)
+    for _ in range(300):
+        pen, kl, g = p.hist_penalty(torch.softmax(s, 1), c, 1)
+        opt.zero_grad()
+        pen.backward()
+        opt.step()
+        p.hist_step(1, kl, g)
+    mean_len = (torch.softmax(s, 1) * torch.cdist(c, p.cells)).sum(1)
+    assert mean_len[p.rows == 0].mean() < 0.7 * mean_len[p.rows == 1].mean()
+    assert float(kl.max()) < 0.05 and p.hist_lambda.shape == (2, 6)
+    root, _ = fake_cs18
+    from canvit.harness.run import RunSettings, run
+    task = _TinyTask(_cfg(root, supervise="every", saccade_stats=True, eval_policies=("policy", "sample")),
+                     rl=_rl(**{**PRIOR, "saccade_prior_mode": "loss", "saccade_prior_reg": "entropy",
+                               "saccade_hist_ema": 0.9, "saccade_prior_scales": (0.5, 1.0), "saccade_prior_scale_eval": 1.0}))
+    run(task=task, spec=task.default_spec(), settings=RunSettings(
+        n_steps=2, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+        run_dir=tmp_path))
+    jp = task._joint
+    sd = jp.state_dict()
+    old = jp.prior.hist_avg.clone()
+    jp.prior.hist_avg = torch.zeros_like(old)
+    jp.load_state_dict(sd)
+    assert torch.equal(jp.prior.hist_avg, old) and old.shape == (2, 6, 12)
+
+
+def test_the_gaze_centred_bias_field_follows_the_fixation_and_zooms():
+    from canvit.harness.policy.retino_bias import GAIN, RetinoBias
+    cells = fixation_candidates(32).reshape(-1, 3)[:, :2]
+    rb = RetinoBias(grid=32)
+    c = cells[[0, 500]]
+    assert rb(cells, c, 1).abs().sum() == 0  # zero init: no bias
+    with torch.no_grad():
+        rb.weight[0, 31 + 2, 31] = 1.0  # offset (dy, dx) = (+2, 0) cells, saccade 1
+    out = rb(cells, c, 1)
+    d = (cells[None] - c[:, None]) * 16  # offsets in cells
+    hit = (d[..., 0].round() == 2) & (d[..., 1].round() == 0)
+    assert torch.allclose(out[hit], torch.full_like(out[hit], GAIN)) and out[~hit].abs().max() < 1e-5
+    assert rb(cells, c, 2).abs().sum() == 0  # another saccade index has its own map
+    rb.zoom = 2.0
+    out = rb(cells, c, 1)
+    hit4 = (d[..., 0].round() == 4) & (d[..., 1].round() == 0)
+    assert torch.allclose(out[hit4], torch.full_like(out[hit4], GAIN))  # the same map, twice the amplitude
+
+
+def test_a_tiny_run_with_the_bias_field_trains_it_and_saves_it(fake_cs18, tmp_path):
+    root, _ = fake_cs18
+    from canvit.harness.run import RunSettings, run
+    task = _TinyTask(_cfg(root, supervise="every", saccade_stats=True, eval_policies=("policy", "sample")),
+                     rl=_rl(**{**PRIOR, "saccade_prior_mode": "loss", "saccade_prior_reg": "entropy", "retino_bias": True}))
+    run(task=task, spec=task.default_spec(), settings=RunSettings(
+        n_steps=2, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+        run_dir=tmp_path))
+    jp = task._joint
+    assert float(jp.scorer.retino_bias.weight.abs().sum()) > 0
+    assert "retino_bias.weight" in jp.state_dict()["scorer"]

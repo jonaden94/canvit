@@ -693,7 +693,7 @@ class SearchRunTask:
                 feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx])
                 scores = joint.scorer(feats, cond=cond)
                 prior = getattr(joint.policy_selector, "prior", None)
-                if prior is not None:  # saccade index 1 for every panel: the figure does not know t
+                if prior is not None and prior.mode == "output":  # saccade index 1 for every panel (t unknown)
                     c = torch.zeros(len(idx), 2, device=scores.device) if centres is None else centres[idx]
                     scores = scores.reshape(len(idx), -1) + prior.log_prior(c, 1)
         finally:

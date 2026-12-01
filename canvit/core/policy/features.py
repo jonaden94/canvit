@@ -36,6 +36,15 @@ def efference_copy_map(centres: Tensor, grid: int, sigma: float) -> Tensor:
     return torch.exp(-(dy * dy + dx * dx) / (2.0 * sigma * sigma)).unsqueeze(1)
 
 
+def eccentricity_map(centres: Tensor, grid: int) -> Tensor:
+    """[B, 2] fixation centres -> [B, 1, grid, grid]: each cell's distance from the fixation (scene width 2),
+    divided by the scene diagonal (2 sqrt 2), so in [0, 1]."""
+    c = (torch.arange(grid, device=centres.device, dtype=torch.float32) + 0.5) * (2.0 / grid) - 1.0
+    dy = c.view(1, grid, 1) - centres[:, 0].float().view(-1, 1, 1)
+    dx = c.view(1, 1, grid) - centres[:, 1].float().view(-1, 1, 1)
+    return (torch.sqrt(dy * dy + dx * dx) / (2.0 * 2.0 ** 0.5)).unsqueeze(1)
+
+
 def group_sizes(canvas_dim: int, groups: tuple[str, ...]) -> list[int]:
     return [1 if g in _SCALAR_GROUPS else canvas_dim for g in groups]
 

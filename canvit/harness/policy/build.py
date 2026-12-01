@@ -267,6 +267,10 @@ def build_policy(
                                            and not rl.select_bn_eval):
         raise ValueError("saccade_prior needs objective='pg' with a dual step (entropy_target set), a fixation grid, a "
                          "per-glimpse reward, no saccade_cost and no select_bn_eval")
+    if rl.saccade_prior_mode == "loss" and rl.saccade_prior_lr > 0:
+        raise ValueError("saccade_prior_mode='loss' has no price (it acts on the output)")
+    if rl.efcopy_form != "bump" and not rl.efference_copy:
+        raise ValueError("efcopy_form needs efference_copy")
     if rl.saccade_prior_scales:
         if rl.saccade_prior == "none" or film_cond_dim is None:
             raise ValueError("saccade_prior_scales needs a saccade_prior and a FiLM-conditioned scorer (search)")
@@ -293,15 +297,23 @@ def build_policy(
     random_sel = RandomSelector(
         is_foveated=is_foveated, foveated_scale=foveated_scale, min_viewpoint_scale=min_viewpoint_scale
     )
+    if rl.retino_bias:
+        if not (is_foveated and (rl.efference_copy or rl.saccade_prior != "none")) or rl.select_bn_eval:
+            raise ValueError("retino_bias needs a fixation grid, efference_copy or a saccade_prior, no select_bn_eval")
+        from canvit.harness.policy.retino_bias import RetinoBias
+        scorer.retino_bias = RetinoBias(grid=int(round(vp_flat.shape[0] ** 0.5))).to(device)
     policy_sel = PolicySelector(
         net=scorer, encoder=encoder, vp_flat=vp_flat, fallback=random_sel,
         mode="argmax" if isinstance(obj, QReg) else "sample",  # PG and VPG are both on-policy
         prime_on_policy=rl.prime_on_policy if isinstance(obj, QReg) else 1.0,
         feats_detached=rl.feats_detached, select_bn_eval=rl.select_bn_eval, generator=generator,
-        efference_copy=rl.efference_copy,
+        efference_copy=rl.efference_copy, efcopy_form=rl.efcopy_form,
         prior=None if rl.saccade_prior == "none" else SaccadePrior(
             vp_flat=vp_flat, lr=rl.saccade_prior_lr, device=device, pooled=rl.saccade_prior == "human_pooled",
-            scales=tuple(rl.saccade_prior_scales), scale_eval=rl.saccade_prior_scale_eval),
+            scales=tuple(rl.saccade_prior_scales), scale_eval=rl.saccade_prior_scale_eval,
+            mode=rl.saccade_prior_mode, reg=rl.saccade_prior_reg, hist_kl=rl.saccade_hist_kl,
+            hist_lr=rl.saccade_hist_lr, hist_lambda0=rl.saccade_hist_lambda0,
+            hist_ema=rl.saccade_hist_ema),
     )
 
     jp = JointPolicy(
