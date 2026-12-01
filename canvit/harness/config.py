@@ -158,6 +158,15 @@ class JointPolicyConfig:
     ``per_step``). ``ema_abs``: divide by an EMA of the mean absolute reward and clip to +-10
     (Haoze). ``none``: no scaling."""
 
+    presence_reward: Literal["none", "only", "add"] = "none"
+    """Search with absent trials, PG with a per-glimpse reward. Per glimpse, every trial (present AND absent) is
+    rewarded with the change of the task head's probability of the CORRECT present/absent answer,
+    delta p = p_t - p_{t-1}, standardised by its own running mean/std, separately for present and absent
+    trials and per depth. ``only``: delta p is the whole reward. ``add``: present trials get
+    (z(delta p) + z(heatmap reward)) / sqrt(2), absent trials z(delta p); the heatmap reward is ``reward``
+    (``fractional`` / ``difference``), standardised over the present trials. ``none``: the historical
+    heatmap reward on the present trials only."""
+
     # Optional per-saccade cost (objective='pg' with any reward, 'qreg'; refused for 'vpg').
     # d = Euclidean distance between consecutive glimpse centres in [-1, 1] units (scene width 2;
     # the first saccade starts at t0's scene centre). "none" (default) leaves every run unchanged.

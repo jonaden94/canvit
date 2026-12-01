@@ -125,6 +125,15 @@ def build_policy(
     # Reward kind + centring + scaling; refuses what the objective cannot honour.
     reward = resolve_reward(objective=obj, reward=rl.reward, center=rl.reward_center, scale=rl.reward_scale)
 
+    if rl.presence_reward != "none":
+        if not isinstance(obj, PG) or (reward.center, reward.scale) != ("running_mean", "running_std") \
+                or reward.kind == "terminal":
+            raise ValueError("presence_reward needs objective='pg' and a per-glimpse reward (fractional / difference) "
+                             "with reward_center='running_mean' and reward_scale='running_std'; got "
+                             f"objective={rl.objective!r}, {reward}")
+        if rl.saccade_cost != "none" or getattr(getattr(canvit, "cfg", None), "n_policy_tokens", 0):
+            raise ValueError("presence_reward is not implemented with a saccade cost or with policy tokens")
+
     # Optional saccade cost: PG with any reward (terminal or per glimpse) and QReg (per glimpse).
     # VPG is refused: its advantage is R - V(s_t) with a learned V that predicts the terminal
     # reward, so a per-step cost would need its own value target; not defined yet.
@@ -296,7 +305,7 @@ def build_policy(
         rl_weight=rl.rl_weight, keep_random_branch=rl.keep_random_branch, second_branch=rl.second_branch,
         target_momentum=rl.target_momentum, device=device,
         prime_target=rl.prime_on_policy, prime_warmup=rl.policy_warmup_steps,
-        reward=reward, saccade_cost=saccade_cost,
+        reward=reward, saccade_cost=saccade_cost, presence_reward=rl.presence_reward,
     )
     if isinstance(obj, PG) and obj.entropy_target is not None:
         alpha0 = obj.entropy_bonus if obj.alpha_init is None else obj.alpha_init

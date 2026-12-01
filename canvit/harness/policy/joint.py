@@ -22,6 +22,7 @@ the PG advantage. The scorer + encoder are probe-free here (INTRINSIC feature
 groups): distillation has no task probe, unlike the ADE20K policy trainer.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -158,6 +159,10 @@ class JointPolicy:
     ema_abs: dict[int, Tensor] = field(default_factory=dict)  # per-depth state of reward_scale='ema_abs'
     saccade_cost: SaccadeCost = field(default_factory=SaccadeCost)
     """Optional per-saccade cost (PG, QReg; not VPG). The default is off."""
+    presence_reward: Literal["none", "only", "add"] = "none"
+    """``JointPolicyConfig.presence_reward`` (search, PG). The default is off."""
+    running_presence: dict[tuple[int, str], RunningNorm] = field(default_factory=dict)  # (depth, group)
+    _rollout_presence: list = field(default_factory=list)  # this rollout's per-glimpse reward statistics (logging)
     _rollout_saccades: list = field(default_factory=list)  # inline path: this rollout's (mean len, mean cost)
     _rollout_entropies: list = field(default_factory=list)  # entropy_update='per_rollout' accumulator
     _logged_entropies: list = field(default_factory=list)  # inline PG: this rollout's entropies, for logging
@@ -329,6 +334,8 @@ class JointPolicy:
         }
         if self.ema_abs:  # only reward_scale='ema_abs' has this state; absent key = historical sidecar
             sd["ema_abs"] = {d: v.detach().cpu() for d, v in self.ema_abs.items()}
+        if self.running_presence:  # only presence_reward has this state; absent key = historical sidecar
+            sd["running_presence"] = {k: (rn.mean, rn.sq, rn.count) for k, rn in self.running_presence.items()}
         if self.critic is not None:  # SAC only; absent keys = historical sidecar
             assert self.target_net is not None
             sd["critic"] = self.critic.state_dict()
@@ -339,6 +346,9 @@ class JointPolicy:
         self.scorer.load_state_dict(sd["scorer"])
         for d, (mean, sq, count) in sd.get("running", {}).items():
             rn = self._norm(int(d))
+            rn.mean, rn.sq, rn.count = mean.to(self.device), sq.to(self.device), count
+        for (d, group), (mean, sq, count) in sd.get("running_presence", {}).items():
+            rn = self._presence_norm(d, group)
             rn.mean, rn.sq, rn.count = mean.to(self.device), sq.to(self.device), count
         if sd.get("log_alpha") is not None and self.log_alpha is not None:
             self.log_alpha = sd["log_alpha"].to(self.device)
@@ -354,6 +364,12 @@ class JointPolicy:
             rn = RunningNorm(momentum=self.target_momentum, device=self.device)
             self.running[depth] = rn
         return rn
+
+    def _presence_norm(self, depth: int, group: str) -> RunningNorm:
+        key = (depth, group)
+        if key not in self.running_presence:
+            self.running_presence[key] = RunningNorm(momentum=self.target_momentum, device=self.device)
+        return self.running_presence[key]
 
     @property
     def defers_credit(self) -> bool:
@@ -409,6 +425,15 @@ class JointPolicy:
             alpha_max=ALPHA_MAX if obj.alpha_max is None else obj.alpha_max,
         )
 
+    def _log_entropy(self, obj: PG, entropy: Tensor) -> None:
+        """Inline PG, once per glimpse: keep the entropy for logging and for the dual step."""
+        self._logged_entropies.append(entropy.detach())
+        if self.log_alpha is not None:
+            if obj.entropy_update == "per_glimpse":
+                self._entropy_step(obj, entropy)
+            else:  # per_rollout: one step on the rollout's mean entropy, in end_rollout()
+                self._rollout_entropies.append(entropy.detach())
+
     def end_rollout(self) -> None:
         """Called by ``run_rollout`` after each policy branch. Takes the ``per_rollout``
         entropy dual step on the inline path; a no-op otherwise. Inline PG: also logs the
@@ -424,6 +449,10 @@ class JointPolicy:
             self.last_step = {"policy_entropy": torch.stack(self._logged_entropies).mean().float(),
                               "alpha": torch.as_tensor(self._alpha(self.objective)).detach().float()}
             self._logged_entropies = []
+        if self._rollout_presence:  # means over the rollout's policy glimpses
+            for k in sorted({k for s in self._rollout_presence for k in s}):
+                self.last_step[k] = torch.stack([s[k] for s in self._rollout_presence if k in s]).nanmean()
+            self._rollout_presence = []
         if self._rollout_saccades:
             lens, costs = zip(*self._rollout_saccades)
             self.last_step["saccade_len"] = torch.stack(lens).mean()
@@ -541,22 +570,54 @@ class JointPolicy:
             target = target - beta * _batch_z(cost, mask, eps=sc.std_eps)
         return target
 
+    def _presence_target(self, depth: int, reward: Tensor, present: Tensor, delta_p: Tensor) -> Tensor:
+        """The target [B] of ALL trials under ``presence_reward`` (see the config). ``reward`` is the raw
+        heatmap reward (used on the ``present`` rows, ``add`` only), ``delta_p`` the change of p(correct answer)."""
+        delta_p = delta_p.float()
+        z_p = torch.zeros_like(delta_p)
+        for group, rows in (("present", present), ("absent", ~present)):
+            if bool(rows.any()):
+                z_p[rows] = self._presence_norm(depth, group).normalize(delta_p[rows])
+        target, stats = z_p, {}
+        if self.presence_reward == "add":
+            z_h = self._standardize(depth, reward, present)
+            target = torch.where(present, (z_p + z_h) / math.sqrt(2.0), z_p)
+            if int(present.sum()) > 1:
+                a, b, s = z_p[present], z_h[present], target[present]
+                stats = {"corr_presence_total": torch.corrcoef(torch.stack([a, s]))[0, 1],
+                         "corr_heatmap_total": torch.corrcoef(torch.stack([b, s]))[0, 1],
+                         "heatmap_reward_sd": reward[present].float().std()}
+        for group, rows in (("present", present), ("absent", ~present)):
+            if int(rows.sum()) > 1:
+                stats[f"presence_reward_sd_{group}"] = delta_p[rows].std()
+                stats[f"presence_reward_{group}"] = delta_p[rows].mean()
+        self._rollout_presence.append(stats)
+        return target.detach()
+
     def glimpse_loss(self, *, depth: int, scores: Tensor, flat_idx: Tensor, reward: Tensor,
                      mask: Tensor | None = None, extra_idx: Tensor | None = None,
                      extra_reward: Tensor | None = None, saccade_len: Tensor | None = None,
-                     saccade_beta: Tensor | None = None) -> Tensor:
+                     saccade_beta: Tensor | None = None, presence_delta: Tensor | None = None) -> Tensor:
         """The weighted policy loss for ONE glimpse. ``scores`` [B, A] carries grad
         (the train-mode scorer forward); ``flat_idx`` [B] is the taken candidate;
         ``reward`` [B] is the raw fractional distill-MSE reduction (detached). ``mask``: as
         in :meth:`trajectory_loss` (PG, and plain QReg: its MSE over the masked-in rows only).
         ``saccade_len`` [B] / ``saccade_beta`` [B]: this glimpse's saccade length and the per-trial
         beta, as in :meth:`trajectory_loss`; the same target formula for PG and QReg (see
-        :meth:`_cost_target`); refused with dense QReg's extra candidates (build_policy)."""
+        :meth:`_cost_target`); refused with dense QReg's extra candidates (build_policy).
+        ``presence_delta`` [B] (``presence_reward`` only): delta p(correct answer). ``mask`` then says which
+        trials are target-present, and every trial carries a reward (:meth:`_presence_target`)."""
         obj = self.objective
         if not (isinstance(obj, QReg) and extra_idx is None):
             self._require_pg_for_mask(mask)
         cost = self._glimpse_cost(saccade_len, saccade_beta)
-        if isinstance(obj, PG):
+        assert (presence_delta is not None) == (self.presence_reward != "none")
+        if presence_delta is not None:
+            assert mask is not None, "presence_reward needs the task's present/absent trials (condition='both')"
+            target = self._presence_target(depth, reward, mask, presence_delta)
+            loss, entropy, _ = pg_loss(scores, flat_idx, target, alpha=self._alpha(obj), crit_all=None)
+            self._log_entropy(obj, entropy)
+        elif isinstance(obj, PG):
             # Historical default (fractional, running_mean + running_std / z_subtract_only)
             # resolves to exactly `self._norm(depth).normalize(reward, subtract_only=...)`.
             target = self._cost_target(depth, reward, mask, cost, saccade_beta)
@@ -565,12 +626,7 @@ class JointPolicy:
             else:
                 loss, entropy, _ = pg_loss(scores, flat_idx, target, alpha=self._alpha(obj), crit_all=None,
                                            mask=mask)
-            self._logged_entropies.append(entropy.detach())
-            if self.log_alpha is not None:
-                if obj.entropy_update == "per_glimpse":
-                    self._entropy_step(obj, entropy)
-                else:  # per_rollout: one step on the rollout's mean entropy, in end_rollout()
-                    self._rollout_entropies.append(entropy.detach())
+            self._log_entropy(obj, entropy)
         elif extra_idx is not None:  # dense QReg: the taken cell + K random cells, one MSE
             assert extra_reward is not None and isinstance(obj, QReg)
             assert cost is None, "the saccade cost does not cost the extra candidates (refused in build_policy)"
