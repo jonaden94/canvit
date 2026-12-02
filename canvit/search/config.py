@@ -103,13 +103,10 @@ class PromptConfig:
     adaln: bool = True
     """AdaLN of the prompt's 1x1 vector in every backbone block, zero at init."""
     tokens: Literal["none", "1x1", "2x2", "3x3"] = "2x2"
-    """PROPOSAL (not decided by the owner). Prompt tokens read by gated cross-attention (tanh gate, 0 at init)
-    before every backbone block: none / the 1x1 cell / the 4 cells of 2x2 / the 9 cells of 3x3 (empty cells
-    masked); a text prompt is one token."""
-    token_mode: Literal["xattn", "prefix"] = "xattn"
-    """How the prompt tokens enter the backbone: 'xattn' = gated cross-attention before every block; 'prefix' =
-    LLaMA-Adapter style, every block's self-attention also attends to the tokens in a separate softmax scaled by a
-    per-head gate (0 at init). Both leave the pretrained model unchanged at init (``prompt.py``)."""
+    """PROPOSAL (not decided by the owner). Prompt tokens: none / the 1x1 cell / the 4 cells of 2x2 / the 9 cells
+    of 3x3 (empty cells masked); a text prompt is one token. Ordinary tokens of the backbone's local sequence (after
+    the registers, no RoPE; self-attention, canvas read and write), added fresh at every glimpse (owner decision
+    2026-12-02, ``prompt.py``)."""
     condition_heads: bool = True
     """The task head is FiLM-conditioned on the prompt (else on a zero vector: the backbone alone carries it)."""
     condition_policy: bool = True

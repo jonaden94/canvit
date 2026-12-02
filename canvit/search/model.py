@@ -56,10 +56,9 @@ class CanViTForVisualSearch(nn.Module):
         if self.prompt_kw is not None:
             from .prompt import PromptConditioning
             bb = self.canvit.backbone
-            self.prompt = PromptConditioning(dim=bb.embed_dim, num_heads=bb.num_heads, n_blocks=bb.n_blocks,
-                                             adaln=self.prompt_kw["adaln"], tokens=self.prompt_kw["tokens"],
-                                             token_mode=self.prompt_kw.get("token_mode", "xattn"))
-            self.prompt.attach(bb)
+            self.prompt = PromptConditioning(dim=bb.embed_dim, n_blocks=bb.n_blocks,
+                                             adaln=self.prompt_kw["adaln"], tokens=self.prompt_kw["tokens"])
+            self.prompt.attach(self.canvit)
             cond_dim = self.head_kw.get("cond_dim", 64)
             film = self.prompt_kw["condition_heads"] and head_kw.get("kind") != "xattn"  # xattn reads the prompt
             self.head_cond = nn.Linear(bb.embed_dim, cond_dim) if film else None

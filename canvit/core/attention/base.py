@@ -81,6 +81,7 @@ class CanvasAttention(nn.Module):
         query_rope: RoPE,
         kv_rope: RoPE,
         mod: Tensor | None = None,
+        kv_mask: Tensor | None = None,
     ) -> Tensor:
         """Cross-attention from query to kv.
 
@@ -90,6 +91,7 @@ class CanvasAttention(nn.Module):
             query_rope: RoPE for query positions
             kv_rope: RoPE for key positions
             mod: optional per-local-token modulation (None = unmodulated).
+            kv_mask: optional [B, N_kv] bool, True = may be attended to (None = all; the historical call).
 
         Returns:
             [B, N_q, out_dim]
@@ -104,7 +106,10 @@ class CanvasAttention(nn.Module):
 
         # Cast K/V to Q's dtype for AMP compatibility (e.g. TPU autocast
         # promotes Q to bf16 via backbone but K/V stay f32 from canvas projections).
-        out: Tensor = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype))
+        if kv_mask is None:
+            out: Tensor = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype))
+        else:
+            out = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype), attn_mask=kv_mask[:, None, None, :])
         out = self.out_proj(from_multihead(out))
         if gate_a is not None:
             out = (1.0 + gate_a) * out  # read residual gate (α0 = 1)

@@ -1,5 +1,5 @@
-"""Prompt conditioning (``canvit/search/prompt.py``): gates at 0 leave the pretrained model unchanged, the
-visual-share rule, the prompt encoder's tokens."""
+"""Prompt conditioning (``canvit/search/prompt.py``): AdaLN at 0 leaves the pretrained model unchanged, prompt
+tokens join the sequence (padding invisible), the visual-share rule, the prompt encoder's tokens."""
 
 import numpy as np
 import pytest
@@ -41,77 +41,58 @@ def _rollout(canvit, images, n=3):
     return outs
 
 
-@pytest.mark.parametrize("tokens", ["none", "1x1", "2x2", "3x3"])
-def test_gates_at_zero_leave_the_model_bit_identical(tokens):
-    """AdaLN (zero-init) and gated prompt tokens (tanh(0)): the backbone's canvas, cls and local tokens after 3
-    glimpses are bit-identical to the unconditioned model; opening the gates changes them."""
+def test_adaln_zero_init_and_no_context_bit_identical():
+    """AdaLN (zero-init) without tokens: the canvas, cls and local tokens after 3 glimpses are bit-identical to the
+    unconditioned model; outside ``use`` nothing changes; a non-zero AdaLN changes the canvas."""
     canvit = _tiny_canvit()
-    d, heads, n_blocks = canvit.backbone.embed_dim, canvit.backbone.num_heads, canvit.backbone.n_blocks
-    cond = PromptConditioning(dim=d, num_heads=heads, n_blocks=n_blocks, adaln=True, tokens=tokens)
+    d, n_blocks = canvit.backbone.embed_dim, canvit.backbone.n_blocks
+    cond = PromptConditioning(dim=d, n_blocks=n_blocks, adaln=True, tokens="none")
     images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(2))
     with torch.no_grad():
         plain = _rollout(canvit, images)
-        cond.attach(canvit.backbone)
+        cond.attach(canvit)
         prompt = _prompt(cond, 4)
         with cond.use(prompt):
-            gated = _rollout(canvit, images)
-        assert all(torch.equal(a, b) for a, b in zip(plain, gated))
-        assert all(torch.equal(a, b) for a, b in zip(plain, _rollout(canvit, images)))  # no context: no effect
+            got = _rollout(canvit, images)
+        assert all(torch.equal(a, b) for a, b in zip(plain, got))
         for lin in cond.adaln:
             torch.nn.init.normal_(lin.weight, std=0.02)
-        if cond.xattn is not None:
-            for x in cond.xattn:
-                x.alpha.fill_(0.5)
         with cond.use(prompt):
-            opened = _rollout(canvit, images)
-        assert not torch.equal(plain[0], opened[0])
-
-
-@torch.no_grad()
-def _open_token_gates(cond: PromptConditioning) -> None:
-    for x in cond.xattn or []:
-        x.alpha.fill_(0.5)
-    for pf in cond.prefix or []:
-        pf.gate.fill_(0.5)
+            moved = _rollout(canvit, images)
+        assert not torch.equal(plain[0], moved[0])
+        assert all(torch.equal(a, b) for a, b in zip(plain, _rollout(canvit, images)))  # no context: no effect
 
 
 @pytest.mark.parametrize("tokens", ["1x1", "2x2", "3x3"])
-def test_prefix_tokens_gates_at_zero_bit_identical_and_open_changes(tokens):
-    """LLaMA-Adapter prefix (token_mode 'prefix', no AdaLN so the tokens alone act): per-head gates at 0 leave the
-    canvas, cls and local tokens after 3 glimpses bit-identical; opened gates change the canvas."""
+def test_prompt_tokens_join_the_sequence(tokens):
+    """Prompt tokens (no AdaLN, so the tokens alone act) change the canvas, cls and local patch tokens from the
+    first glimpse on; outside ``use`` the model is the historical one, bit for bit."""
     canvit = _tiny_canvit()
-    d, heads, n_blocks = canvit.backbone.embed_dim, canvit.backbone.num_heads, canvit.backbone.n_blocks
-    cond = PromptConditioning(dim=d, num_heads=heads, n_blocks=n_blocks, adaln=False, tokens=tokens,
-                              token_mode="prefix")
-    assert cond.xattn is None and cond.prefix is not None
+    cond = PromptConditioning(dim=canvit.backbone.embed_dim, n_blocks=canvit.backbone.n_blocks, adaln=False,
+                              tokens=tokens)
     images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(2))
     with torch.no_grad():
         plain = _rollout(canvit, images)
-        cond.attach(canvit.backbone)
-        prompt = _prompt(cond, 4)
-        with cond.use(prompt):
-            gated = _rollout(canvit, images)
-        assert all(torch.equal(a, b) for a, b in zip(plain, gated))
-        _open_token_gates(cond)
-        with cond.use(prompt):
-            opened = _rollout(canvit, images)
-        assert not torch.equal(plain[0], opened[0])
+        cond.attach(canvit)
+        with cond.use(_prompt(cond, 4)):
+            got = _rollout(canvit, images)
+        assert all(not torch.equal(a, b) for a, b in zip(plain[:3], got[:3]))  # glimpse 1: canvas, cls, patches
+        assert got[2].shape == plain[2].shape  # the prompt tokens' outputs are dropped
+        assert all(torch.equal(a, b) for a, b in zip(plain, _rollout(canvit, images)))
 
 
-@pytest.mark.parametrize("mode", ["xattn", "prefix"])
-def test_masked_prompt_cells_have_no_effect(mode):
-    """With the gates open, changing the tokens of masked (empty) cells changes nothing, bit for bit."""
+def test_masked_prompt_slots_have_no_effect():
+    """Changing the tokens of masked slots (text rows' 3 padding slots, an empty 2x2 cell) changes nothing, bit for
+    bit; the unmasked tokens do matter."""
     canvit = _tiny_canvit()
-    d, heads, n_blocks = canvit.backbone.embed_dim, canvit.backbone.num_heads, canvit.backbone.n_blocks
-    cond = PromptConditioning(dim=d, num_heads=heads, n_blocks=n_blocks, adaln=False, tokens="2x2",
-                              token_mode=mode)
-    cond.attach(canvit.backbone)
-    _open_token_gates(cond)
+    d = canvit.backbone.embed_dim
+    cond = PromptConditioning(dim=d, n_blocks=canvit.backbone.n_blocks, adaln=False, tokens="2x2")
+    cond.attach(canvit)
     images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(2))
     with torch.no_grad():
         prompt = _prompt(cond, 4)
         assert prompt.token_mask is not None and prompt.tokens is not None
-        assert not bool(prompt.token_mask.all())  # text rows (1 token) and the empty 2x2 cell are masked
+        assert not bool(prompt.token_mask.all())
         with cond.use(prompt):
             ref = _rollout(canvit, images)
         noisy = prompt.tokens.clone()
@@ -121,30 +102,52 @@ def test_masked_prompt_cells_have_no_effect(mode):
             got = _rollout(canvit, images)
         assert all(torch.equal(a, b) for a, b in zip(ref, got))
         noisy2 = prompt.tokens.clone()
-        noisy2[prompt.token_mask] += 1.0  # the unmasked tokens do matter
+        noisy2[prompt.token_mask] += 1.0
         with cond.use(type(prompt)(vec=prompt.vec, tokens=noisy2, token_mask=prompt.token_mask, raw=prompt.raw,
                                    visual=prompt.visual)):
             moved = _rollout(canvit, images)
         assert not torch.equal(ref[0], moved[0])
 
 
-@pytest.mark.parametrize("mode", ["xattn", "prefix"])
-def test_closed_token_gates_get_a_gradient(mode):
-    """At init (gates 0) every block's token gate gets a non-zero gradient from a loss on the canvas, so the
-    zero init cannot deadlock (the value path behind the gate is not zero)."""
+def test_padding_slots_equal_no_slots():
+    """A text row's one token among 3 padding slots (2x2 mode) gives the same result as that row with a single
+    token (1x1 mode, the same weights): padding is invisible, up to float rounding of the other kernel."""
     canvit = _tiny_canvit()
-    d, heads, n_blocks = canvit.backbone.embed_dim, canvit.backbone.num_heads, canvit.backbone.n_blocks
-    cond = PromptConditioning(dim=d, num_heads=heads, n_blocks=n_blocks, adaln=False, tokens="2x2",
-                              token_mode=mode)
-    cond.attach(canvit.backbone)
-    gates = [x.alpha for x in cond.xattn] if mode == "xattn" else [pf.gate for pf in cond.prefix]
-    assert all(bool((g == 0).all()) for g in gates)
+    d, n_blocks = canvit.backbone.embed_dim, canvit.backbone.n_blocks
+    c4 = PromptConditioning(dim=d, n_blocks=n_blocks, adaln=False, tokens="2x2")
+    c1 = PromptConditioning(dim=d, n_blocks=n_blocks, adaln=False, tokens="1x1")
+    c1.load_state_dict(c4.state_dict())
+    images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        p4, p1 = _prompt(c4, 4, visual_rows=()), _prompt(c1, 4, visual_rows=())
+        assert p4.tokens.shape[1] == 4 and not bool(p4.token_mask[:, 1:].any())
+        assert torch.equal(p4.tokens[:, 0], p1.tokens[:, 0])
+        c4.attach(canvit)
+        with c4.use(p4):
+            a = _rollout(canvit, images)
+        for h in c4._handles:
+            h.remove()
+        c1.attach(canvit)
+        with c1.use(p1):
+            b = _rollout(canvit, images)
+        assert all(torch.allclose(x, y, atol=1e-5, rtol=1e-5) for x, y in zip(a, b))
+
+
+def test_prompt_tokens_get_a_gradient():
+    """A loss on the canvas reaches the prompt Linears and the cell embeddings through the tokens alone."""
+    canvit = _tiny_canvit()
+    cond = PromptConditioning(dim=canvit.backbone.embed_dim, n_blocks=canvit.backbone.n_blocks, adaln=False,
+                              tokens="2x2")
+    cond.attach(canvit)
     images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(2))
     with cond.use(_prompt(cond, 4)):
         outs = _rollout(canvit, images, n=2)
-    (outs[3].square().mean() + outs[5].square().mean()).backward()  # canvas and local tokens of glimpse 2
-    for g in gates:
-        assert g.grad is not None and bool((g.grad != 0).all()), g.grad
+    outs[3].square().mean().backward()  # the canvas after glimpse 2
+    enc = cond.encoder
+    for p in (enc.text.weight, enc.visual.weight, enc.cell_pos):
+        assert p.grad is not None and bool(p.grad.abs().sum() > 0)
+    assert not bool(enc.cell_pos.grad[5:].abs().sum() > 0)  # 3x3 cells are not used in 2x2 mode
+    assert not bool(enc.cell_pos.grad[0].abs().sum() > 0)  # nor the 1x1 cell (only the fallback uses it)
 
 
 def test_encoder_normalises_and_builds_the_tokens():
@@ -159,8 +162,8 @@ def test_encoder_normalises_and_builds_the_tokens():
     cov[2, 1:5] = 0        # row 2: no covered 2x2 cell -> falls back to its 1x1 cell
     feat = torch.randn(b, 14, 768) * 7
     p = enc(visual=visual, text=torch.randn(b, 768) * 3, vp_feat=feat, vp_cov=cov)
-    for n in seen:          # every vector enters its Linear with unit length
-        assert torch.allclose(n, torch.ones_like(n), atol=1e-5)
+    for n in seen:          # every vector enters its Linear with length sqrt(768): unit-size entries
+        assert torch.allclose(n, torch.full_like(n, 768 ** 0.5), atol=1e-3)
     assert p.vec.shape == (b, 16) and p.tokens.shape == (b, 4, 16)
     assert p.token_mask.tolist() == [[True, False, False, False], [True, False, True, True],
                                      [True, False, False, False], [True, False, False, False]]

@@ -1,25 +1,25 @@
 """Prompt conditioning for search on the curated release: text and visual prompts, no class index.
 
-Owner decisions of 2026-11-26 (``canvit_claude/canvit/search/04-prompt-conditioning-decisions.md``):
+Owner decisions of 2026-11-26 and 2026-12-02 (``canvit_claude/canvit/search/04-prompt-conditioning-decisions.md``):
 
 - **Prompt vectors** (decision 3): text = the Talk2DINO vector of the trial's text (``text_encoder.py``), visual =
   the release's pre-extracted DINOv3 cell features of another instance (``vp_feat`` [14, 768]: 1x1, then 2x2 and
-  3x3 row by row). Every 768-d vector is L2-normalised, then one trainable Linear per prompt type maps it to the
-  backbone width (``PromptEncoder``).
+  3x3 row by row). Every 768-d vector is L2-normalised and multiplied by sqrt(768) (2026-12-02: unit-size entries,
+  the input scale default initialisations assume; a unit vector's entries are ~1/sqrt(768), which left the prompt
+  signal below the Linear's random bias), then one trainable Linear per prompt type maps it to the backbone width
+  (``PromptEncoder``).
 - **AdaLN in the backbone** (decision 4): per block, a zero-initialised Linear of the prompt's 1x1 vector gives
   ``(gamma1, beta1, gamma2, beta2)`` applied to the block's two LayerNorm outputs, ``h * (1 + gamma) + beta``.
-  Zero at init = the pretrained model unchanged, bit for bit (``1 + 0`` and ``+ 0`` are exact).
-- **Prompt tokens** (decision 4): none / 1x1 / 2x2 / 3x3 cell tokens (2x2 = exactly the 4 cells of the 2x2 grid,
-  without the 1x1; empty cells, coverage 0, are masked); a text prompt gives one token. INTERPRETATION (to be
-  confirmed by the owner): the local stream reads the tokens through a Flamingo-style gated cross-attention before
-  every block, ``x + tanh(alpha) * XAttn(LN(x), tokens)`` with ``alpha`` = 0 at init, rather than by appending
-  them to the self-attention sequence; only the gate makes "the pretrained model starts unchanged" exact.
-  ``token_mode='prefix'`` (owner 2026-11-26): LLaMA-Adapter instead (``PromptPrefix``), the block's own
-  self-attention also attends to the tokens through a separate, zero-gated softmax.
-- Both attach to ``canvit.backbone.blocks`` through forward hooks (``PromptConditioning.attach``): ``canvit.core`` is
-  not edited, the backbone's checkpoint keys stay, and the prompt's parameters live under ``prompt.*`` of the search
-  model. The batch's prompt is set as a context (``with conditioning.use(prompt): ...``) around the backbone calls;
-  without a context the hooks do nothing.
+  Zero at init = the pretrained model unchanged, bit for bit (``1 + 0`` and ``+ 0`` are exact). Attached by forward
+  hooks on ``canvit.backbone.blocks`` (``PromptConditioning.attach``); active inside ``with conditioning.use(prompt)``.
+- **Prompt tokens** (2026-12-02): none / 1x1 / 2x2 / 3x3 cell tokens (2x2 = exactly the 4 cells of the 2x2 grid,
+  without the 1x1); a text prompt gives one token. They are ORDINARY tokens of the backbone's local sequence
+  (``CanViT.forward(prompt_tokens=, prompt_mask=)``): prefix tokens after the registers, without RoPE, in
+  self-attention and the canvas read and write like the registers, added fresh at every glimpse. No mechanism
+  keeps the pretrained model unchanged at init (owner decision). Padding slots (a text row in a batch with visual
+  rows, empty visual cells) are masked as keys. Each visual cell gets a learned position embedding (zero at
+  init), so the cells are not an unordered set. (Replaces the gated cross-attention and the LLaMA-Adapter prefix of
+  2026-11-26, whose softmax over the prompt keys alone gives a single text token weight 1 for every query.)
 - **Visual share** (decision 2): ``assign_prompt_types`` decides per trial of an epoch whether it gets its visual
   prompt, and which text-only trials are dropped, so that the epoch's share of visual prompts is ``s``.
 """
@@ -94,13 +94,16 @@ class PromptInputs:
 
 class PromptEncoder(nn.Module):
     """Text vectors [B, 768] and / or visual cells [B, 14, 768] -> :class:`Prompt` (decision 3: L2-normalise every
-    768-d vector, then one trainable Linear per prompt type, shared by the type's cells)."""
+    768-d vector and multiply it by sqrt(768), then one trainable Linear per prompt type, shared by the type's cells;
+    visual cell tokens also get their cell's learned position embedding, zero at init)."""
 
     def __init__(self, *, dim: int, tokens: TokenOption, in_dim: int = PROMPT_DIM):
         super().__init__()
         self.tokens = tokens
+        self.in_scale = in_dim ** 0.5
         self.text = nn.Linear(in_dim, dim)
         self.visual = nn.Linear(in_dim, dim)
+        self.cell_pos = nn.Parameter(torch.zeros(N_CELLS, dim))
 
     def forward(self, *, visual: Tensor, text: Tensor | None = None, vp_feat: Tensor | None = None,
                 vp_cov: Tensor | None = None) -> Prompt:
@@ -114,13 +117,13 @@ class PromptEncoder(nn.Module):
         if bool(is_t.any()):
             assert text is not None, "text rows need their text vectors"
             t = F.normalize(text[is_t].float(), dim=-1)
-            raw[is_t], vec[is_t] = t, self.text(t).float()  # float: autocast may give half
+            raw[is_t], vec[is_t] = t, self.text(t * self.in_scale).float()  # float: autocast may give half
         cells = None
         if bool(is_v.any()):
             assert vp_feat is not None and vp_cov is not None, "visual rows need vp_feat and vp_cov"
             cells = F.normalize(vp_feat[is_v].float(), dim=-1)  # [n_v, 14, 768]; an empty cell (zeros) stays 0
             raw[is_v] = cells[:, 0]
-            vec[is_v] = self.visual(cells[:, 0]).float()
+            vec[is_v] = self.visual(cells[:, 0] * self.in_scale).float()
         if self.tokens == "none":
             return Prompt(vec=vec, tokens=None, token_mask=None, raw=raw, visual=visual)
         sl = TOKEN_CELLS[self.tokens]
@@ -131,103 +134,37 @@ class PromptEncoder(nn.Module):
         if cells is not None:
             assert vp_cov is not None
             cov = vp_cov[is_v].to(dev)[:, sl]
-            tv = self.visual(cells[:, sl]).float()  # [n_v, k, D]
+            tv = (self.visual(cells[:, sl] * self.in_scale) + self.cell_pos[sl]).float()  # [n_v, k, D]
             mv = cov > 0
             empty = ~mv.any(dim=1)  # no covered cell at this grid (cannot happen for 1x1): fall back to the 1x1 cell
             if bool(empty.any()):
-                tv[empty, 0], mv[empty, 0] = vec[is_v][empty], True
+                tv[empty, 0], mv[empty, 0] = vec[is_v][empty] + self.cell_pos[0], True
             tok[is_v], mask[is_v] = tv, mv
         return Prompt(vec=vec, tokens=tok, token_mask=mask, raw=raw, visual=visual)
 
 
-# --- gated conditioning of the backbone ------------------------------------------------------------------------
-
-class GatedPromptXAttn(nn.Module):
-    """Flamingo's gated cross-attention: ``x + tanh(alpha) * Attn(q=LN(x), kv=tokens)``, alpha = 0 at init."""
-
-    def __init__(self, *, dim: int, num_heads: int):
-        super().__init__()
-        self.num_heads = num_heads
-        self.norm = nn.LayerNorm(dim)
-        self.q, self.k, self.v, self.out = (nn.Linear(dim, dim) for _ in range(4))
-        self.alpha = nn.Parameter(torch.zeros(1))
-
-    def forward(self, x: Tensor, tokens: Tensor, mask: Tensor) -> Tensor:
-        b, n, d = x.shape
-        h = self.num_heads
-
-        def heads(t: Tensor) -> Tensor:
-            return t.reshape(b, t.shape[1], h, d // h).transpose(1, 2)
-
-        q = heads(self.q(self.norm(x)))
-        k, v = heads(self.k(tokens).to(q.dtype)), heads(self.v(tokens).to(q.dtype))
-        att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None, None, :])
-        return x + torch.tanh(self.alpha).to(x.dtype) * self.out(att.transpose(1, 2).reshape(b, n, d)).to(x.dtype)
-
-
-class PromptPrefix(nn.Module):
-    """LLaMA-Adapter-style prompt prefix for ONE backbone block (Zhang et al. 2023, zero-init attention).
-
-    The block's self-attention queries also attend to the prompt tokens, in a SEPARATE softmax, scaled per head by
-    a gate initialised at 0 and added to the attention output before its output projection:
-    ``proj(Attn(q, k, v) + g * Attn(q, k_p, v_p))``. The tokens are not sequence tokens (nothing updates them).
-    ``k_p, v_p`` = the block's OWN (live) k / v projections of ``LN(A tokens)``, with ``A`` a per-block Linear
-    (identity at init) and a fresh LayerNorm: LLaMA-Adapter's per-layer prompt through the layer's projections,
-    here starting from the shared prompt tokens. No RoPE on the prompt keys (they have no position)."""
-
-    def __init__(self, *, dim: int, num_heads: int):
-        super().__init__()
-        self.adapt = nn.Linear(dim, dim)
-        nn.init.eye_(self.adapt.weight)
-        nn.init.zeros_(self.adapt.bias)
-        self.norm = nn.LayerNorm(dim)
-        self.gate = nn.Parameter(torch.zeros(num_heads))
-
-    def forward(self, attn: nn.Module, x: Tensor, rope, tokens: Tensor, mask: Tensor) -> Tensor:
-        """The term to add to ``attn``'s output for its input ``x`` (= ``proj`` of the gated prefix attention,
-        without proj's bias). Every row has at least one unmasked token (``PromptEncoder``)."""
-        from canvit.core.rope import rope_apply_with_prefix
-        b, n, d = x.shape
-        h, dh = attn.num_heads, attn.head_dim  # type: ignore[attr-defined]
-        w, bias = attn.qkv.weight, attn.qkv.bias  # type: ignore[attr-defined]
-        q = F.linear(x, w[:d], bias[:d]).reshape(b, n, h, dh).transpose(1, 2)
-        q = rope_apply_with_prefix(x=q, rope=rope)  # the queries exactly as the block's own attention uses them
-        t = self.norm(self.adapt(tokens)).to(x.dtype)
-        m = t.shape[1]
-        k = F.linear(t, w[d:2 * d]).reshape(b, m, h, dh).transpose(1, 2)  # k has no bias in this backbone
-        v = F.linear(t, w[2 * d:], bias[2 * d:]).reshape(b, m, h, dh).transpose(1, 2)
-        o = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype), attn_mask=mask[:, None, None, :],
-                                           scale=attn.scale)  # type: ignore[attr-defined]
-        o = o * self.gate.to(o.dtype)[None, :, None, None]
-        return F.linear(o.transpose(1, 2).reshape(b, n, d), attn.proj.weight)  # type: ignore[attr-defined]
-
+# --- conditioning of the backbone -----------------------------------------------------------------------------
 
 class PromptConditioning(nn.Module):
-    """AdaLN (``adaln``) and gated prompt tokens (``tokens``), per backbone block, attached by forward hooks.
-    ``token_mode``: 'xattn' = Flamingo gated cross-attention before the block (``GatedPromptXAttn``), 'prefix' =
-    LLaMA-Adapter prefix inside the block's self-attention (``PromptPrefix``)."""
+    """The prompt encoder and the per-block AdaLN (``adaln``). ``attach(canvit)`` registers forward hooks: AdaLN on
+    the blocks' LayerNorms, and a pre-hook on ``CanViT.forward`` that adds the prompt tokens
+    (``prompt_tokens`` / ``prompt_mask``) to every call made while a prompt is in use, so no call site can miss
+    them."""
 
-    def __init__(self, *, dim: int, num_heads: int, n_blocks: int, adaln: bool, tokens: TokenOption,
-                 token_mode: Literal["xattn", "prefix"] = "xattn"):
+    def __init__(self, *, dim: int, n_blocks: int, adaln: bool, tokens: TokenOption):
         super().__init__()
-        if token_mode not in ("xattn", "prefix"):
-            raise ValueError(f"token_mode {token_mode!r}: 'xattn' or 'prefix'")
         self.encoder = PromptEncoder(dim=dim, tokens=tokens)
         self.adaln = nn.ModuleList([nn.Linear(dim, 4 * dim) for _ in range(n_blocks)]) if adaln else None
         if self.adaln is not None:
             for lin in self.adaln:  # zero at init: gamma = beta = 0
                 nn.init.zeros_(lin.weight)
                 nn.init.zeros_(lin.bias)
-        self.xattn = (nn.ModuleList([GatedPromptXAttn(dim=dim, num_heads=num_heads) for _ in range(n_blocks)])
-                      if tokens != "none" and token_mode == "xattn" else None)
-        self.prefix = (nn.ModuleList([PromptPrefix(dim=dim, num_heads=num_heads) for _ in range(n_blocks)])
-                       if tokens != "none" and token_mode == "prefix" else None)
         self._ctx: Prompt | None = None
         self._handles: list = []
 
     @contextmanager
     def use(self, prompt: Prompt | None) -> Iterator[None]:
-        """The backbone is conditioned on ``prompt`` inside the block (None: unconditioned)."""
+        """Every CanViT forward inside the block is conditioned on ``prompt`` (None: unconditioned)."""
         prev = self._ctx
         self._ctx = prompt
         try:
@@ -235,18 +172,21 @@ class PromptConditioning(nn.Module):
         finally:
             self._ctx = prev
 
-    def attach(self, backbone: nn.Module) -> None:
-        """Register the hooks on ``backbone.blocks`` (idempotent)."""
+    def attach(self, canvit: nn.Module) -> None:
+        """Register the hooks on ``canvit`` (a ``CanViT``; idempotent)."""
         if self._handles:
             return
-        for i, blk in enumerate(backbone.blocks):  # type: ignore[attr-defined]
-            if self.adaln is not None:
+        self._handles.append(canvit.register_forward_pre_hook(self._token_hook, with_kwargs=True))
+        if self.adaln is not None:
+            for i, blk in enumerate(canvit.backbone.blocks):  # type: ignore[attr-defined]
                 self._handles.append(blk.norm1.register_forward_hook(self._adaln_hook(i, 0)))
                 self._handles.append(blk.norm2.register_forward_hook(self._adaln_hook(i, 1)))
-            if self.xattn is not None:
-                self._handles.append(blk.register_forward_pre_hook(self._xattn_hook(i)))
-            if self.prefix is not None:
-                self._handles.append(blk.attn.register_forward_hook(self._prefix_hook(i)))
+
+    def _token_hook(self, _module, args, kwargs):
+        if self._ctx is None or self._ctx.tokens is None:
+            return None
+        assert "prompt_tokens" not in kwargs, "prompt tokens passed explicitly while a prompt is in use"
+        return args, {**kwargs, "prompt_tokens": self._ctx.tokens, "prompt_mask": self._ctx.token_mask}
 
     def _adaln_hook(self, i: int, which: int):
         def hook(_module, _inputs, out: Tensor):
@@ -255,26 +195,6 @@ class PromptConditioning(nn.Module):
             assert self.adaln is not None
             g, b = self.adaln[i](self._ctx.vec)[:, None, :].chunk(4, dim=-1)[2 * which: 2 * which + 2]
             return out * (1.0 + g.to(out.dtype)) + b.to(out.dtype)
-        return hook
-
-    def _xattn_hook(self, i: int):
-        def hook(_module, args):
-            ctx = self._ctx
-            if ctx is None or ctx.tokens is None:
-                return None
-            assert self.xattn is not None and ctx.token_mask is not None
-            return (self.xattn[i](args[0], ctx.tokens, ctx.token_mask), *args[1:])
-        return hook
-
-
-    def _prefix_hook(self, i: int):
-        def hook(attn, args, out: Tensor):
-            ctx = self._ctx
-            if ctx is None or ctx.tokens is None:
-                return None
-            assert self.prefix is not None and ctx.token_mask is not None
-            x, rope = args[0], args[1]  # SelfAttention.forward(x, rope)
-            return out + self.prefix[i](attn, x, rope, ctx.tokens, ctx.token_mask).to(out.dtype)
         return hook
 
 
@@ -314,5 +234,5 @@ def assign_prompt_types(has_vp: np.ndarray, share: float, *, seed: int, epoch: i
     return ShareResult(keep=keep, visual=has_vp.copy(), f=f, p_keep_text=p)
 
 
-__all__ = ["N_CELLS", "PROMPT_DIM", "PROMPT_TYPES", "TOKEN_CELLS", "GatedPromptXAttn", "Prompt",
+__all__ = ["N_CELLS", "PROMPT_DIM", "PROMPT_TYPES", "TOKEN_CELLS", "Prompt",
            "PromptConditioning", "PromptEncoder", "PromptInputs", "ShareResult", "TokenOption", "assign_prompt_types"]

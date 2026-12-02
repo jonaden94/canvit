@@ -54,7 +54,7 @@ class _TinyPromptTask(SearchRunTask):
         torch.manual_seed(0)
         p = self.cfg.prompt
         keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline
-        kw = {"adaln": p.adaln, "tokens": p.tokens, "token_mode": p.token_mode, "condition_heads": p.condition_heads,
+        kw = {"adaln": p.adaln, "tokens": p.tokens, "condition_heads": p.condition_heads,
               "scene_grid": G if keep_scene else None, "teacher_dim": TEACHER_DIM}
         model = CanViTForVisualSearch(backbone_name="vits16", model_config=self.backbone_config, n_classes=None,
                                       prompt_kw=kw, **self._head_kw())
@@ -100,7 +100,7 @@ def test_prompt_search_trains_and_validates(share):
     assert torch.isfinite(torch.tensor(last["total_loss"]))
     types = ["text"] if share == 0 else ["visual"] if share == 1 else ["text", "visual"]
     assert task._eval_prompt_types() == types
-    assert task.best_metric == "found_mean_policy"
+    assert task.best_metric == "found_cell_mean_policy"
 
 
 def test_val_keys_per_prompt_type_and_band(tmp_path):
@@ -119,6 +119,12 @@ def test_val_keys_per_prompt_type_and_band(tmp_path):
         assert f"{ty}/found_cos_t2_policy" in full
     assert out["found_mean_policy"] == pytest.approx((out["text/found_mean_policy"]
                                                       + out["visual/found_mean_policy"]) / 2)
+    for ty in ("text", "visual"):  # the cell criterion (metric of record) is never below the strict one
+        assert out[f"{ty}/found_cell_mean_policy"] >= out[f"{ty}/found_mean_policy"]
+        assert f"{ty}/hit_cell_t2_policy" in out and f"{ty}/found_cos_cell_t2_policy" in full
+        assert f"{ty}/found_cell_t2_policy_band10-99" in out
+    assert out["found_cell_mean_policy"] == pytest.approx((out["text/found_cell_mean_policy"]
+                                                           + out["visual/found_cell_mean_policy"]) / 2)
     # the visual pass sees only the trials with a visual prompt (i % 4 < 2: 8 of 12 here), the text pass all 12
     assert sum(v for k, v in full.items() if k.startswith("text/n_trials_band")) == 12
     assert sum(v for k, v in full.items() if k.startswith("visual/n_trials_band")) == 8
@@ -214,17 +220,19 @@ def test_coco_zero_shot_test_with_prompts(fake_cs18, fake_vp_release):  # noqa: 
     assert "text/found_mean_random" in out and "visual/found_mean_random" in out
 
 
-def test_prefix_token_mode_trains():
-    """token_mode 'prefix' through the real task: trains, and the prefix modules are in the head group."""
-    task = _TinyPromptTask(_cfg(visual_share=0.5, token_mode="prefix"), rl=_rl(reward="fractional"))
+def test_prompt_tokens_train():
+    """Prompt tokens without AdaLN through the real task: trains, the encoder (incl. the cell embeddings) is in the
+    head group and moves."""
+    task = _TinyPromptTask(_cfg(visual_share=0.5, adaln=False, tokens="2x2"), rl=_rl(reward="fractional"))
     last = _run(task)
     assert torch.isfinite(torch.tensor(last["total_loss"]))
+    trained = task.built
     model, head = task.build_model(torch.device("cpu"))
-    assert model.prompt.xattn is None and model.prompt.prefix is not None
+    assert not torch.equal(trained.prompt.encoder.cell_pos, model.prompt.encoder.cell_pos)
     joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
                               generator=torch.Generator().manual_seed(0))
     groups = task.trainable_param_groups(model=model, head=head, joint=joint, spec=task.default_spec())
-    assert {id(q) for q in model.prompt.prefix.parameters()} <= {id(q) for q in groups["head"]}
+    assert {id(q) for q in model.prompt.encoder.parameters()} <= {id(q) for q in groups["head"]}
 
 
 def _frozen(spec):
@@ -272,14 +280,14 @@ def test_xattn_readout_refusals():
 
 @pytest.mark.parametrize("rows", ["no_visual", "no_text"])
 @pytest.mark.parametrize("ddp", [False, True])
-@pytest.mark.parametrize("variant", ["xattn_tokens_cosine", "prefix_xattn_readout"])
+@pytest.mark.parametrize("variant", ["tokens_cosine", "tokens_xattn_readout"])
 def test_ddp_every_trainable_parameter_gets_a_grad(rows, ddp, variant):
     """Under DDP (``_ddp``) every trainable parameter of the model and the scorer has a grad tensor after the step's
     backward, also those this batch does not use (a batch without visual rows / without text rows; the kept scene
     head of the cosine baseline): the harness all-reduces only grads that are not None, rank by rank. Single GPU:
     unchanged, such parameters keep grad None."""
-    cfg = (_cfg(visual_share=0.5, eval_cosine_baseline=True) if variant == "xattn_tokens_cosine"
-           else replace(_cfg(visual_share=0.5, token_mode="prefix"), head="xattn", head_width=32))
+    cfg = (_cfg(visual_share=0.5, eval_cosine_baseline=True) if variant == "tokens_cosine"
+           else replace(_cfg(visual_share=0.5), head="xattn", head_width=32))
 
     class _Task(_TinyPromptTask):
         def build_loaders(self, *, world_size, rank):

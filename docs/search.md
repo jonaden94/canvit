@@ -89,17 +89,18 @@ default), samples are exactly as before.
 
 ### Prompt-cued search (`--cfg.prompt.cue prompt`, `prompt.py`)
 
-Owner decisions of 2026-11-26. Training on the curated release with text and visual prompts, no class index:
+Owner decisions of 2026-11-26, revised 2026-12-02 (tokens, input scale, cell metric). Training on the curated release with text and visual prompts, no class index:
 
 - **Prompts:** text = Talk2DINO of the trial's text; visual = the trial's `vp_feat` cells. Every 768-d vector
-  L2-normalised, then one trainable Linear per type.
+  L2-normalised and multiplied by sqrt(768) (unit-size entries), then one trainable Linear per type; each visual
+  cell token also gets a learned cell embedding (zero at init).
 - **Backbone conditioning:** AdaLN of the prompt's 1x1 vector in every block (zero at init) and prompt tokens
-  (`--cfg.prompt.tokens none|1x1|2x2|3x3`, default 2x2) read by a gated cross-attention before every block (tanh
-  gate, 0 at init): the pretrained model starts unchanged. Attached by forward hooks; `canvit/core` is unchanged.
-  `--cfg.prompt.token-mode prefix` instead feeds the tokens LLaMA-Adapter style: every block's self-attention also
-  attends to them (keys/values from the block's own k/v projections of a per-block Linear + LayerNorm of the
-  tokens, no RoPE), in a separate softmax scaled by a per-head gate (0 at init) and added before the output
-  projection. The tokens are not sequence tokens; empty cells are masked.
+  (`--cfg.prompt.tokens none|1x1|2x2|3x3`, default 2x2; a text prompt is one token). The tokens are ordinary tokens
+  of the local sequence (`CanViT.forward(prompt_tokens=, prompt_mask=)`): prefix tokens after the registers, no
+  RoPE, in self-attention and the canvas read and write like the registers, added fresh at every glimpse, outputs
+  dropped. Padding slots and empty cells are masked as keys. Nothing keeps the pretrained model unchanged at init
+  once tokens are on. Attached by hooks (`PromptConditioning.attach`): AdaLN on the block norms, the tokens through
+  a pre-hook on `CanViT.forward`, active inside `PromptConditioning.use(prompt)`.
 - **Heads / policy:** FiLM-conditioned on the prompt (`--cfg.prompt.condition-heads/-policy`, on).
   `--cfg.head xattn` replaces the FiLM U-Net head with a cross-attention readout (`head.PromptQueryHead`): the
   prompt's vector (and its tokens, if any) are the queries of a small one-way decoder over the canvas tokens
@@ -121,12 +122,14 @@ Owner decisions of 2026-11-26. Training on the curated release with text and vis
 - **Distillation** `--cfg.prompt.distill-weight` (0 = off): the pretraining scene loss on the canvas next to the
   search loss; val logs `scene_cos`.
 - **Validation:** per prompt type (`text/...`, `visual/...`; plain keys = their mean), per class-size band; metric
-  of record `found_mean_policy` = mean found over t1..t9 (n_timesteps 10). Only the policy rule by default, no
+  of record `found_cell_mean_policy` = mean over t1..t9 (n_timesteps 10) of `found_cell` (the canvas cell of the
+  heatmap's argmax overlaps the box; `hit_cell` likewise for fixations); the strict `found` / `hit` (point inside the
+  box) and the 10 % square criterion are logged too. Only the policy rule by default, no
   automatic random pass (list `--cfg.eval-policies policy random` or run `harness.evaluate` for a baseline; a run
   without a policy must list a rule). `--cfg.prompt.eval-cosine-baseline`: the zero-shot
   baseline (cosine of the predicted DINOv3 features and the prompt), `found_cos_*`.
 - **With `--cfg.retina all` / the saccade cost** (main's options): validation runs every retina, the prompt types
-  inside each one; `eval.jsonl` holds `<retina>/<type>/<key>`, and the plain keys (best.pt's `found_mean_policy`) are
+  inside each one; `eval.jsonl` holds `<retina>/<type>/<key>`, and the plain keys (best.pt's `found_cell_mean_policy`) are
   the mean over retinas of the mean over types. A beta-conditioned saccade cost appends beta to the policy's FiLM
   input after the prompt vector's projection (needs `--cfg.prompt.condition-policy`, on by default).
 - **COCO-Search18 zero-shot test:** `harness.evaluate search` with `--cfg.dataset coco_search18 --cfg.data-root

@@ -84,10 +84,15 @@ class SelfAttention(nn.Module):
             k = rope_apply_with_prefix(x=k, rope=rope)
         return q, k, v
 
-    def forward(self, x: Tensor, rope: RoPE) -> Tensor:
+    def forward(self, x: Tensor, rope: RoPE, key_mask: Tensor | None = None) -> Tensor:
+        """``key_mask`` [B, N] bool (True = may be attended to): padding tokens excluded as keys (prompt-cued
+        search's prompt tokens). None = every token, the historical call."""
         B, N, D = x.shape
         q, k, v = self._qkv(x, rope)
-        out = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+        if key_mask is None:
+            out = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask[:, None, None, :], scale=self.scale)
         return self.proj(out.transpose(1, 2).reshape(B, N, D))
 
     def forward_with_readers(self, x: Tensor, rope: RoPE, readers: Tensor) -> tuple[Tensor, Tensor]:
@@ -139,10 +144,15 @@ class ViTBlock(nn.Module):
             self.ls1 = LayerScale(dim, layerscale_init)
             self.ls2 = LayerScale(dim, layerscale_init)
 
-    def forward(self, x: Tensor, rope: RoPE, mod: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, rope: RoPE, mod: Tensor | None = None, key_mask: Tensor | None = None) -> Tensor:
+        """``key_mask``: see ``SelfAttention.forward`` (standard block only)."""
         if not self.modulated:
-            x = x + self.ls1(self.attn(self.norm1(x), rope))
+            if key_mask is None:
+                x = x + self.ls1(self.attn(self.norm1(x), rope))
+            else:
+                x = x + self.ls1(self.attn(self.norm1(x), rope, key_mask))
             return x + self.ls2(self.mlp(self.norm2(x)))
+        assert key_mask is None, "a key mask is not implemented for modulated blocks"
         if mod is None:
             # Identity-at-init regime (raw == 0): gamma=1, beta=0, alpha=alpha0.
             x = x + self._alpha0 * self.attn(self.norm1(x), rope)

@@ -30,6 +30,7 @@ from .config import SearchConfig, search_policy_config
 from .loss import (
     argmax_centres,
     box_centres,
+    cell_overlaps_box,
     inside_box,
     per_image_loss,
     percent_label,
@@ -200,8 +201,8 @@ class SearchRunTask:
         """Last-glimpse ``found`` (the task head's argmax inside the target box) under the
         learned policy, or under random fixations when no policy is trained (``--preset probe``)."""
         last = self.cfg.n_timesteps - 1
-        if self._prompt_mode:  # decision 8: the mean found rate over glimpses t1..t(T-1)
-            return "found_mean_policy" if self._joint is not None else "found_mean_random"
+        if self._prompt_mode:  # decisions 8 + 2026-12-02: the mean cell-criterion found rate over t1..t(T-1)
+            return "found_cell_mean_policy" if self._joint is not None else "found_cell_mean_random"
         return f"found_t{last}_policy" if self._joint is not None else f"found_t{last}_random"
 
     # --- capabilities & defaults ------------------------------------------
@@ -354,7 +355,7 @@ class SearchRunTask:
             raise ValueError("prompt-cued search needs at least one of: --cfg.prompt.adaln, prompt tokens, "
                              "--cfg.prompt.condition-heads (otherwise the heatmap never sees the prompt)")
         keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline
-        prompt_kw = {"adaln": p.adaln, "tokens": p.tokens, "token_mode": p.token_mode,
+        prompt_kw = {"adaln": p.adaln, "tokens": p.tokens,
                      "condition_heads": p.condition_heads, "scene_grid": c.scene_size // 16 if keep_scene else None}
         return CanViTForVisualSearch.from_pretrained_backbone(
             c.model_repo, n_classes=None, prompt_kw=prompt_kw, **self._head_kw()).to(device)
@@ -746,8 +747,8 @@ class SearchRunTask:
         (a list) collects the figure's per-glimpse frames. Returns per-timestep lists of the
         heatmap KL [B], the presence logit [B] (None without a presence head), and a dict of
         per-timestep [B] bool checks: ``argmax_in`` / ``argmax_overlap`` (the task head's
-        argmax inside the target box / its ``overlap_box_frac`` square overlapping it) and
-        ``fix_in`` / ``fix_overlap`` (the same for fixation t)."""
+        argmax inside the target box / its ``overlap_box_frac`` square overlapping it / its canvas cell
+        overlapping it) and ``fix_in`` / ``fix_overlap`` / ``fix_cell`` (the same for fixation t)."""
         from canvit.harness.rollout.eval_viewpoints import deploy_rollout_viewpoints
         from canvit.harness.rollout.engine import _to_vp
 
@@ -755,8 +756,9 @@ class SearchRunTask:
         tmap = target_map(boxes, grid=cg, kind=self.cfg.loss, sigma=self.cfg.target_sigma)
         losses: list[Tensor] = []
         presences: list[Tensor | None] = []
-        checks: dict[str, list[Tensor]] = {k: [] for k in ("argmax_in", "argmax_overlap", "fix_in", "fix_overlap",
-                                                            "cos_in", "cos_overlap", "scene_cos", "saccade_len")}
+        checks: dict[str, list[Tensor]] = {k: [] for k in ("argmax_in", "argmax_overlap", "argmax_cell", "fix_in",
+                                                            "fix_overlap", "fix_cell", "cos_in", "cos_overlap",
+                                                            "cos_cell", "scene_cos", "saccade_len")}
         prev_centre: list[Tensor] = []  # the previous fixation, for the saccade length
         cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
         frac = self.cfg.overlap_box_frac
@@ -782,8 +784,10 @@ class SearchRunTask:
             guess, fix = argmax_centres(logits), vp.centers.flip(-1)  # both (x, y)
             checks["argmax_in"].append(inside_box(guess, boxes))
             checks["argmax_overlap"].append(square_overlaps_box(guess, boxes, box_frac=frac))
+            checks["argmax_cell"].append(cell_overlaps_box(guess, boxes, grid=cg))
             checks["fix_in"].append(inside_box(fix, boxes))
             checks["fix_overlap"].append(square_overlaps_box(fix, boxes, box_frac=frac))
+            checks["fix_cell"].append(cell_overlaps_box(fix, boxes, grid=cg))
             # saccade length to fixation t (scene units, width 2, as the saccade cost); t0 has none (0)
             centre = vp.centers.float()
             checks["saccade_len"].append((centre - prev_centre[0]).norm(dim=-1) if prev_centre
@@ -798,6 +802,7 @@ class SearchRunTask:
                     g_cos = argmax_centres(cos.view(B, cg, cg))
                     checks["cos_in"].append(inside_box(g_cos, boxes))
                     checks["cos_overlap"].append(square_overlaps_box(g_cos, boxes, box_frac=frac))
+                    checks["cos_cell"].append(cell_overlaps_box(g_cos, boxes, grid=cg))
             if record is not None:
                 idx = self._viz_index(boxes)
                 record.append(self._viz_capture(model, hidden=hidden, logits=logits[idx],
@@ -850,8 +855,9 @@ class SearchRunTask:
         Prompt-cued search (decision 8): one pass per prompt type -- text on every val trial, visual on the
         trials with a visual prompt; only the trained type when the visual share is 0 or 1. Keys of a type are
         prefixed ``text/`` / ``visual/``; the plain keys are the mean over the evaluated types. The metric of
-        record ``found_mean_<policy>`` = the mean of ``found`` over glimpses t1..t(T-1), averaged over the types
-        (``prompt.best_prompt_type``). Only the rules in ``cfg.eval_policies`` run (owner 2026-11-26: no automatic
+        record ``found_cell_mean_<policy>`` = the mean of ``found_cell`` over glimpses t1..t(T-1), averaged over the
+        types (``prompt.best_prompt_type``; owner 2026-12-02, was ``found_mean``, still logged). Only the rules in
+        ``cfg.eval_policies`` run (owner 2026-11-26: no automatic
         random passes; a baseline is a listed rule or a separate ``harness.evaluate``).
 
         ``--cfg.retina all`` (a multi-retina backbone through every retina): each retina is
@@ -888,10 +894,10 @@ class SearchRunTask:
             L = T - 1
             for name, d in per.items():
                 out.update({f"{name}/{k}_t{L}_{p}": d[f"{k}_t{L}_{p}"]
-                            for k in ("found", "hit", "correct_found", "presence_acc") for p in policies
-                            if f"{k}_t{L}_{p}" in d})
-                out.update({f"{name}/found_mean_{p}": d[f"found_mean_{p}"] for p in policies
-                            if f"found_mean_{p}" in d})
+                            for k in ("found", "hit", "found_cell", "hit_cell", "correct_found", "presence_acc")
+                            for p in policies if f"{k}_t{L}_{p}" in d})
+                out.update({f"{name}/{c}_mean_{p}": d[f"{c}_mean_{p}"] for c in ("found", "found_cell")
+                            for p in policies if f"{c}_mean_{p}" in d})
         if run_dir is not None:
             import json
             from pathlib import Path
@@ -913,8 +919,9 @@ class SearchRunTask:
                for ty in self._eval_prompt_types()}
         for ty, (f, o) in per.items():
             for p in policies:
-                f[f"found_mean_{p}"] = o[f"found_mean_{p}"] = sum(
-                    f[f"found_t{t}_{p}"] for t in range(1, T)) / max(T - 1, 1)
+                for c in ("found", "found_cell"):
+                    f[f"{c}_mean_{p}"] = o[f"{c}_mean_{p}"] = sum(
+                        f[f"{c}_t{t}_{p}"] for t in range(1, T)) / max(T - 1, 1)
         full, out = {}, {}
         for ty, (f, o) in per.items():
             full |= {f"{ty}/{k}": v for k, v in f.items()}
@@ -927,7 +934,8 @@ class SearchRunTask:
         sel = self.cfg.prompt.best_prompt_type
         if sel != "mean" and sel in per:
             for p in policies:
-                out[f"found_mean_{p}"] = full[f"found_mean_{p}"] = per[sel][0][f"found_mean_{p}"]
+                for c in ("found", "found_cell"):
+                    out[f"{c}_mean_{p}"] = full[f"{c}_mean_{p}"] = per[sel][0][f"{c}_mean_{p}"]
         return full, out
 
     @staticmethod
@@ -951,7 +959,9 @@ class SearchRunTask:
         - ``found``: the task head's argmax lies inside the target box (strict).
         - ``found_X_percent``: a square of side ``overlap_box_frac`` x scene around that argmax
           overlaps the box (GVSM's fixation box / Haoze's rule).
-        - ``hit`` / ``hit_X_percent``: the same two criteria on the FIXATIONS: some fixation
+        - ``found_cell``: the canvas cell of that argmax overlaps the box (positive area; owner 2026-12-02, the
+          metric of record of prompt-cued search via ``found_cell_mean``; ``loss.cell_overlaps_box``).
+        - ``hit`` / ``hit_X_percent`` / ``hit_cell``: the same three criteria on the FIXATIONS: some fixation
           0..t (t0, the fixed centre, included) satisfied it.
 
         ``correct_<criterion>``, over all trials: a target-present trial counts if it is
@@ -978,9 +988,11 @@ class SearchRunTask:
         pct = percent_label(self.cfg.overlap_box_frac)
         # criterion -> (rollout check, cumulative over the fixations so far?)
         crit = {"found": ("argmax_in", False), f"found_{pct}": ("argmax_overlap", False),
-                "hit": ("fix_in", True), f"hit_{pct}": ("fix_overlap", True)}
+                "found_cell": ("argmax_cell", False),
+                "hit": ("fix_in", True), f"hit_{pct}": ("fix_overlap", True), "hit_cell": ("fix_cell", True)}
         if self._prompt_mode and self.cfg.prompt.eval_cosine_baseline:
-            crit |= {"found_cos": ("cos_in", False), f"found_cos_{pct}": ("cos_overlap", False)}
+            crit |= {"found_cos": ("cos_in", False), f"found_cos_{pct}": ("cos_overlap", False),
+                     "found_cos_cell": ("cos_cell", False)}
         distill = self._prompt_mode and self.cfg.prompt.distill_weight > 0
         scene_cos = {p: 0.0 for p in policies}
         keys = ("kl", "tpos", "tneg", "fpos", "sac", *crit, *(f"correct_{c}" for c in crit))
@@ -1099,9 +1111,10 @@ class SearchRunTask:
                     if has_presence:
                         full[f"presence_acc_t{T - 1}_{p}_band{name}"] = bs["presence_ok"] / max(bs["n"], 1)
                     full[f"n_trials_band{name}"] = bs["n"]
-            band_keys = [k for k in full if "_band" in k and k.split("_t")[0] in ("found", "correct_found",
-                                                                                  "presence_acc", "n")]
-        per_glimpse = {"loss", "found", "hit", "correct_found", "presence_acc"}
+            band_keys = [k for k in full if "_band" in k and k.split("_t")[0] in ("found", "found_cell",
+                                                                                  "correct_found", "presence_acc",
+                                                                                  "n")]
+        per_glimpse = {"loss", "found", "hit", "found_cell", "hit_cell", "correct_found", "presence_acc"}
         # ordered by metric, then fixation rule, then glimpse (W&B shows panels in log order)
         out = {f"{k}_t{t}_{p}": full[f"{k}_t{t}_{p}"]
                for k in names for p in policies for t in range(T) if k in per_glimpse or t == T - 1}
@@ -1142,7 +1155,7 @@ class SearchRunTask:
             wanted += [f"{c}_{s}" for s in every if c == "found" or s.endswith("policy")]
             wanted += [f"{c}_{s}" for s in last]
             wanted.append(f"{c}_gain")
-        for c in (f"found_{pct}", f"hit_{pct}"):
+        for c in (f"found_{pct}", f"hit_{pct}", "found_cell", "hit_cell"):
             wanted += [f"{c}_{s}" for s in last] + [f"{c}_gain"]
         for c in ("correct_found", f"correct_found_{pct}"):
             wanted += [f"{c}_t{L}_policy", f"{c}_t{L}_random"]

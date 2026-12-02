@@ -17,6 +17,7 @@ from canvit.search.data import (
 )
 from canvit.search.loss import (
     argmax_centres,
+    cell_overlaps_box,
     inside_box,
     per_image_loss,
     percent_label,
@@ -167,6 +168,27 @@ def test_multiple_boxes_share_the_mass():
     boxes = torch.cat([_box(0.5, 0.5), _box(-0.5, -0.5)], dim=1)  # one sample, two boxes
     t = target_map(boxes, grid=G, kind="nll_point", sigma=0.0)
     assert (t > 0).sum() == 2 and torch.allclose(t[t > 0], torch.tensor([0.5, 0.5]))
+
+
+def test_cell_criterion_on_small_boxes():
+    """``cell_overlaps_box``: the canvas cell containing the point overlaps the box with positive area. A box
+    smaller than a cell and between cell centres (strictly unfindable) is found from anywhere in its cell."""
+    g = 32  # cells of 2/32 = 0.0625 in [-1, 1] units; cell 16 spans [0, 0.0625], centre 0.03125
+    small = torch.tensor([[[0.01, 0.01, 0.02, 0.02]]])
+    pt = lambda x, y: torch.tensor([[x, y]])  # noqa: E731
+    centre = pt(0.03125, 0.03125)
+    assert not inside_box(centre, small).item()  # the strict criterion misses it at its own cell's centre
+    assert cell_overlaps_box(centre, small, grid=g).item()
+    assert cell_overlaps_box(pt(0.06, 0.001), small, grid=g).item()  # any point of that cell
+    assert not cell_overlaps_box(pt(0.07, 0.03), small, grid=g).item()  # the next cell
+    edge = torch.tensor([[[0.0625, 0.0, 0.07, 0.03]]])  # starts at cell 16's right edge
+    assert not cell_overlaps_box(centre, edge, grid=g).item()  # touching = zero area
+    assert cell_overlaps_box(pt(0.07, 0.01), edge, grid=g).item()
+    assert cell_overlaps_box(pt(1.0, -1.0), torch.tensor([[[0.97, -1.0, 1.0, -0.99]]]), grid=g).item()  # borders
+    absent = torch.full((1, 1, 4), float("nan"))
+    assert not cell_overlaps_box(centre, absent, grid=g).item()
+    two = torch.tensor([[[0.5, 0.5, 0.6, 0.6], [0.01, 0.01, 0.02, 0.02]]])  # any of several boxes
+    assert cell_overlaps_box(centre, two, grid=g).item()
 
 
 def test_localisation_criteria():

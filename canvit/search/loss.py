@@ -103,6 +103,17 @@ def inside_box(points: Tensor, boxes: Tensor) -> Tensor:
     return (inside & valid).any(-1)
 
 
+def cell_overlaps_box(points: Tensor, boxes: Tensor, *, grid: int) -> Tensor:
+    """[B] bool: does the canvas cell (of a ``grid`` x ``grid`` grid over the scene) that contains each point (x, y)
+    overlap any of its target boxes with positive area? The cell criterion (``found_cell`` / ``hit_cell``, owner
+    2026-12-02): a box smaller than a cell, or one lying between cell centres, can be found, which the strict
+    criterion cannot (8.1 % of basic-v3's present val boxes contain no centre of a 32 x 32 cell). Rows whose boxes
+    are all NaN (target absent) never overlap."""
+    cell = ((points.float() + 1) / 2 * grid).floor().clamp(0, grid - 1)
+    centre = (cell + 0.5) / grid * 2 - 1
+    return square_overlaps_box(centre, boxes, box_frac=1.0 / grid)
+
+
 def square_overlaps_box(points: Tensor, boxes: Tensor, *, box_frac: float) -> Tensor:
     """[B] bool: does a square of side ``box_frac`` x scene centred on each point (x, y)
     overlap any of its target boxes with positive area? The lenient criterion

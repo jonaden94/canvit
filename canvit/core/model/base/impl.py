@@ -36,8 +36,10 @@ log = logging.getLogger(__name__)
 class LocalTokens:
     """Tokens in the local stream (processed by backbone blocks).
 
-    Layout: [vpe?, recurrent_cls, policy?, registers, patches]. ``policy`` holds the policy
+    Layout: [vpe?, recurrent_cls, policy?, registers, prompt?, patches]. ``policy`` holds the policy
     tokens only in ``policy_token_mode="full"``; read-only policy tokens run beside the stream.
+    ``prompt``: prompt-cued search's prompt tokens (``forward(prompt_tokens=...)``), ordinary prefix
+    tokens of this glimpse (no RoPE, not carried in the state).
     """
 
     vpe: Tensor | None     # [B, 1, D] - viewpoint encoding (optional)
@@ -45,6 +47,7 @@ class LocalTokens:
     registers: Tensor      # [B, n_regs, D] - backbone register tokens
     patches: Tensor        # [B, H*W, D] - image patch tokens
     policy: Tensor | None = None  # [B, K, D] - policy tokens in "full" mode
+    prompt: Tensor | None = None  # [B, P, D] - prompt tokens (prompt-cued search)
 
     def pack(self) -> Tensor:
         parts = []
@@ -53,17 +56,21 @@ class LocalTokens:
         parts.append(self.recurrent_cls)
         if self.policy is not None:
             parts.append(self.policy)
-        parts.extend([self.registers, self.patches])
+        parts.append(self.registers)
+        if self.prompt is not None:
+            parts.append(self.prompt)
+        parts.append(self.patches)
         return torch.cat(parts, dim=1)
 
     @property
     def n_prefix(self) -> int:
         n_pol = self.policy.shape[1] if self.policy is not None else 0
-        return (1 if self.vpe is not None else 0) + 1 + n_pol + self.registers.shape[1]
+        n_prompt = self.prompt.shape[1] if self.prompt is not None else 0
+        return (1 if self.vpe is not None else 0) + 1 + n_pol + self.registers.shape[1] + n_prompt
 
     @staticmethod
     def unpack(x: Tensor, *, has_vpe: bool, n_registers: int, n_patches: int,
-               n_policy: int = 0) -> "LocalTokens":
+               n_policy: int = 0, n_prompt: int = 0) -> "LocalTokens":
         idx = 0
         vpe: Tensor | None = None
         if has_vpe:
@@ -77,8 +84,12 @@ class LocalTokens:
             idx += n_policy
         registers = x[:, idx : idx + n_registers]
         idx += n_registers
+        prompt: Tensor | None = None
+        if n_prompt:
+            prompt = x[:, idx : idx + n_prompt]
+            idx += n_prompt
         patches = x[:, idx : idx + n_patches]
-        return LocalTokens(vpe, recurrent_cls, registers, patches, policy)
+        return LocalTokens(vpe, recurrent_cls, registers, patches, policy, prompt)
 
 
 @dataclass
@@ -411,7 +422,14 @@ class CanViT(nn.Module):
         canvas_grid_size: int | None = None,
         canvas_rope: RoPE | None = None,
         modulation: Modulation | None = None,
+        prompt_tokens: Tensor | None = None,
+        prompt_mask: Tensor | None = None,
     ) -> CanViTOutput:
+        """``prompt_tokens`` [B, P, local_dim] (prompt-cued search): extra prefix tokens of the local stream
+        for this glimpse, after the registers, without RoPE. They take part in self-attention and in the canvas
+        read and write like the registers; their outputs are dropped. ``prompt_mask`` [B, P] bool (True = a
+        real token): padding slots are excluded as keys of the self-attention and the canvas write. Without
+        prompt tokens every computation is the historical one."""
         B = image.shape[0]
         recurrent_cls = state.recurrent_cls
         canvas = state.canvas
@@ -448,9 +466,21 @@ class CanViT(nn.Module):
         stream = self.policy_stream if readers is not None else None
         n_pol_local = policy_in.shape[1] if full_policy else 0  # type: ignore[union-attr]
 
+        n_prompt = 0
+        key_mask: Tensor | None = None  # [B, N_local] True = may be attended to; None = all tokens
+        if prompt_tokens is not None:
+            assert readers is None, "prompt tokens are not implemented with read-only / isolated policy tokens"
+            assert self.token_modulation is None, "prompt tokens are not implemented with per-token modulation"
+            n_prompt = prompt_tokens.shape[1]
+            prompt_tokens = prompt_tokens.to(patches.dtype)
         tokens = LocalTokens(vpe=vpe_tok, recurrent_cls=recurrent_cls, registers=registers,
-                             patches=patches, policy=policy_in if full_policy else None)
+                             patches=patches, policy=policy_in if full_policy else None, prompt=prompt_tokens)
         local = tokens.pack()
+        if prompt_mask is not None and not bool(prompt_mask.all()):
+            assert prompt_tokens is not None and prompt_mask.shape == prompt_tokens.shape[:2]
+            n_before = tokens.n_prefix - n_prompt
+            key_mask = torch.ones(B, local.shape[1], dtype=torch.bool, device=local.device)
+            key_mask[:, n_before:n_before + n_prompt] = prompt_mask.to(local.device)
 
         n_prefix = tokens.n_prefix
         assert local.shape[1] == n_prefix + n_patches
@@ -486,7 +516,9 @@ class CanViT(nn.Module):
 
         for block_idx in range(self.backbone.n_blocks):
             block_mod = mod.block[block_idx] if mod is not None else None
-            if readers is None:
+            if readers is None and key_mask is not None:
+                local = self.backbone.blocks[block_idx](local, local_rope_backbone, block_mod, key_mask)
+            elif readers is None:
                 local = self.backbone.blocks[block_idx](local, local_rope_backbone, block_mod)
             elif stream is not None:  # isolated: own weights, reads the block's k, v detached
                 local, k_blk, v_blk = self.backbone.blocks[block_idx].forward_with_kv(local, local_rope_backbone)
@@ -512,9 +544,15 @@ class CanViT(nn.Module):
 
             if write_idx < len(self.write_after_blocks) and block_idx == self.write_after_blocks[write_idx]:
                 write_mod = mod.write[write_idx] if (mod is not None and mod.write) else None
-                write_out = self.canvas_write[write_idx](
-                    query=canvas, kv=local, query_rope=spatial_rope, kv_rope=local_rope_xattn, mod=write_mod
-                )
+                if key_mask is None:
+                    write_out = self.canvas_write[write_idx](
+                        query=canvas, kv=local, query_rope=spatial_rope, kv_rope=local_rope_xattn, mod=write_mod
+                    )
+                else:
+                    write_out = self.canvas_write[write_idx](
+                        query=canvas, kv=local, query_rope=spatial_rope, kv_rope=local_rope_xattn, mod=write_mod,
+                        kv_mask=key_mask,
+                    )
                 canvas = write_out if self.cfg.canvas_update_mode == "convex" else canvas + write_out
                 if stream is not None:  # the tokens receive the write too (detached local tokens)
                     assert empty_xattn_rope is not None
@@ -531,7 +569,7 @@ class CanViT(nn.Module):
             canvas = sa_block(canvas, spatial_rope)
 
         out = LocalTokens.unpack(local, has_vpe=has_vpe, n_registers=n_regs, n_patches=n_patches,
-                                 n_policy=n_pol_local)
+                                 n_policy=n_pol_local, n_prompt=n_prompt)
 
         vpe_processed = out.vpe.squeeze(1) if out.vpe is not None else None
 

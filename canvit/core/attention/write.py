@@ -55,9 +55,11 @@ class CanvasWriteAttention(CanvasAttention):
         query_rope: RoPE,
         kv_rope: RoPE,
         mod: Tensor | None = None,
+        kv_mask: Tensor | None = None,
     ) -> Tensor:
         if self.gate_linear is None:
-            return super().forward(query=query, kv=kv, query_rope=query_rope, kv_rope=kv_rope, mod=mod)
+            return super().forward(query=query, kv=kv, query_rope=query_rope, kv_rope=kv_rope, mod=mod,
+                                   kv_mask=kv_mask)
 
         qn, kv_normed, _ = self._apply_local_mod(self.q_norm(query), self.kv_norm(kv), mod)
         q = to_multihead(self.q_proj(qn), self.num_heads)
@@ -67,6 +69,10 @@ class CanvasWriteAttention(CanvasAttention):
         q = rope_apply_with_prefix(x=q, rope=query_rope)
         k = rope_apply_with_prefix(x=k, rope=kv_rope)
 
-        attn_out = from_multihead(F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype)))
+        if kv_mask is None:
+            attn_out = from_multihead(F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype)))
+        else:
+            attn_out = from_multihead(F.scaled_dot_product_attention(
+                q, k.to(q.dtype), v.to(q.dtype), attn_mask=kv_mask[:, None, None, :]))
         gate = self.gate_linear(attn_out).sigmoid()
         return query.lerp(attn_out.to(query.dtype), gate.to(query.dtype))
