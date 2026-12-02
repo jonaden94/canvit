@@ -119,6 +119,17 @@ class BoundSearchTask:
         material. 0 on target-absent trials (no target map; masked out of the reward)."""
         return per_image_loss(self.logits(readout), self.target)
 
+    @torch.no_grad()
+    def p_correct(self, readout: Tensor) -> Tensor:
+        """[B] the task head's probability of the correct present/absent answer (``presence_reward``)."""
+        return torch.sigmoid(self.logit_correct(readout))
+
+    @torch.no_grad()
+    def logit_correct(self, readout: Tensor) -> Tensor:
+        """[B] the logit of :meth:`p_correct` (``presence_reward_form='logit'``)."""
+        pres = self.model.search_head(readout.float(), self.cue())[1]
+        return torch.where(self.present, pres.float(), -pres.float())
+
     def step_loss(self, readout: Tensor) -> TaskLoss:
         heat, pres = self.model.search_head(readout.float(), self.cue())
         kl = per_image_loss(heat, self.target)
@@ -449,6 +460,8 @@ class SearchRunTask:
                 f"reward={jp.reward.kind!r} needs the task loss at EVERY glimpse, but supervise='last' "
                 "trains the head on the last glimpse only, so the early losses (and the rewards built "
                 "from them) are noise. Use --cfg.supervise every, or --rl.reward terminal.")
+        if rl.presence_reward != "none" and c.condition != "both":
+            raise ValueError("presence_reward needs the presence head and target-absent trials: --cfg.condition both")
         if self._prompt_mode:
             if conditioned:  # the prompt's 1x1 vector (detached: the policy gradient stays out of the prompt)
                 jp.scorer.add_module("prompt_cond", nn.Linear(model.canvit.backbone.embed_dim, c.cond_dim).to(device))

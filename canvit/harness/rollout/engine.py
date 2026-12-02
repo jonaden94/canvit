@@ -336,6 +336,12 @@ def run_rollout(
             beta = getattr(task, "saccade_beta", None)
             assert beta is not None, "a beta-conditioned saccade cost needs the task's per-trial saccade_beta"
             beta_kw = {"saccade_beta": beta}
+        # presence_reward (visual search): p(correct present/absent answer) after the previous glimpse.
+        presence = is_policy and joint is not None and joint.presence_reward != "none"
+        prev_p: Tensor | None = None
+        p_fn = None
+        if presence:
+            p_fn = task.logit_correct if joint.presence_reward_form == "logit" else task.p_correct  # type: ignore
         sac_prev: dict[str, Tensor] = {}  # SAC: the previous policy step, for its critic term
 
         # Optional per-glimpse task metrics (distill's scene/cls sub-losses), summed
@@ -376,6 +382,8 @@ def run_rollout(
             prev_centre = vp0.centers.detach().float()
         if is_policy and (not defer or step_rewards):  # seed the reward denominator with the FULL-anchor loss
             prev_pi_loss = task.per_image_loss(gout.readout).detach()
+        if presence:
+            prev_p = p_fn(gout.readout)
 
         chunk_loss = _tw_loss(L, 0)
         chunk_pol: Tensor | None = None  # the policy terms inside chunk_loss (grad split only)
@@ -471,6 +479,11 @@ def run_rollout(
                         prev_loss=prev_pi_loss, amp_ctx=amp_ctx)
                     extra_kw = {"extra_idx": e_idx, "extra_reward": e_rew}
                 prev_pi_loss = cur_pi
+                if presence:
+                    assert prev_p is not None
+                    cur_p = p_fn(gout.readout)
+                    extra_kw["presence_delta"] = cur_p - prev_p
+                    prev_p = cur_p
                 ploss = joint.glimpse_loss(depth=t, scores=aux["scores"], flat_idx=aux["flat_idx"], reward=reward,
                                            **mask_kw, **extra_kw, **({"saccade_len": sacc_len, **beta_kw}
                                                                      if measure_saccades else {}))
