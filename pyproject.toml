@@ -40,7 +40,8 @@ dependencies = [
 demo = ["scikit-learn>=1.7.0"]
 # Human scanpath evaluation (`python -m canvit.harness.evaluate scanpath`, docs/scanpath.md): pysaliency (MIT) is the
 # metric and dataset authority. Pinned: the evaluation uses its baseline and dataset internals.
-scanpath = ["pysaliency==0.2.23"]
+# pandas: pysaliency imports it at import time but does not declare it.
+scanpath = ["pysaliency==0.2.23", "pandas"]
 
 [build-system]
 requires = ["hatchling"]
@@ -69,6 +70,8 @@ explicit = true
 fovi = { path = "../fovi", editable = true }
 dinov3 = { git = "https://github.com/facebookresearch/dinov3.git", rev = "54694f7627fd815f62a5dcc82944ffa6153bbb76" }
 dinov3-in1k-probes = { git = "https://github.com/m2b3/dinov3-in1k-probes.git" }
+# scanpath extra: pysaliency 0.2.23 is not on PyPI (only 0.2.22); this is its dev branch commit.
+pysaliency = { git = "https://github.com/matthias-k/pysaliency.git", rev = "472822656a660b7f64934caddd47a6920dadacd3" }
 # cu126 group pulls torch/torchvision from the cu126 index (sm_70-compatible).
 torch = [{ index = "pytorch-cu126", group = "cu126" }]
 torchvision = [{ index = "pytorch-cu126", group = "cu126" }]
