@@ -20,7 +20,9 @@ from canvit.harness.config import FoveatedScaleConfig, JointPolicyConfig
 def _default_data_root() -> Path:
     if root := os.environ.get("COCO_SEARCH18_ROOT"):
         return Path(root)
-    return Path("/user/henrich1/u25995/jonathan/datasets/coco_search18")
+    # All human scanpath datasets live in datasets/human_scanpaths/ since 2026-12-04 (owner); the old path
+    # datasets/coco_search18 was a link into the curation folder datasets/visual_search/.
+    return Path("/mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/coco_search18")
 
 
 def _default_wandb_project() -> str | None:

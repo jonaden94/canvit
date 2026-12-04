@@ -40,7 +40,9 @@ python -m canvit.harness.evaluate search --opts.ckpt <run>/checkpoints/best.pt -
 
 ## Data (`data.py`)
 
-- **Dataset:** the padded release (Haoze's setting) at `datasets/coco_search18`, in its
+- **Dataset:** the padded release (Haoze's setting) at `datasets/human_scanpaths/coco_search18` (since 2026-12-04;
+  every human scanpath dataset lives in `datasets/human_scanpaths/`; checkpoints trained before store the removed
+  path `datasets/coco_search18`: evaluate them with `--cfg.data-root <new path>`), in its
   restructured layout of 2026-11-06 (the only one supported): all images in a flat `images/`,
   the JSONs in `fixations/`. The 18 classes are a fixed list (`COCO_SEARCH18_CLASSES`).
 - **Target-present:** boxes from `fixations/coco_search18_fixations_TP_*_split{1,2}.json`,
@@ -51,7 +53,7 @@ python -m canvit.harness.evaluate search --opts.ckpt <run>/checkpoints/best.pt -
   `present` and `text` (the category name, for the text-cued path).
 - **Augmentation:** default is h-flip plus a random crop that always keeps the whole target
   box. The rest is optional.
-- **Unpadded COCO-Search18** (`datasets/visual_search/coco_search18_nopadding`, the COCO originals
+- **Unpadded COCO-Search18** (`datasets/human_scanpaths/coco_search18_nopadding`, the COCO originals
   with mapped boxes) has the same layout and loads through the same adapter with
   `--cfg.data-root <that folder>`; it is letterboxed like every other picture.
 
