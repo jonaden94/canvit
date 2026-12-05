@@ -32,10 +32,11 @@ from canvit.search.release import (
 
 RELEASE = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v1")
 # Releases whose reference epochs the slow parity test checks: basic-v1, basic-v2 (visual prompts), basic-v3-text and
-# basic-v3 (+ the V3Det negatives, source_match on) once they exist, and any extra release dirs in
+# basic-v3 (+ the V3Det negatives, source_match on), basic-v4 (+ isa.parquet in the sampler) once they exist, and any
+# extra release dirs in
 # $CANVIT_EXTRA_RELEASES (os.pathsep-separated; e.g. a partial release in progress).
 # Nothing is ever imported from a release folder (it must never be written to, not even a __pycache__).
-PARITY_RELEASES = [RELEASE, *(RELEASE.parent / n for n in ("basic-v2", "basic-v3-text", "basic-v3")),
+PARITY_RELEASES = [RELEASE, *(RELEASE.parent / n for n in ("basic-v2", "basic-v3-text", "basic-v3", "basic-v4")),
                    *(Path(p) for p in os.environ.get("CANVIT_EXTRA_RELEASES", "").split(os.pathsep) if p)]
 W, H = 320, 200  # stored picture size (before the fix)
 BOX = (0.25, 0.5, 0.125, 0.25)  # x, y, w, h as fractions of the FIXED picture: a white rectangle

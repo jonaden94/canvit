@@ -60,7 +60,7 @@ python -m canvit.harness.evaluate search --opts.ckpt <run>/checkpoints/best.pt -
 ### Curated release (`--cfg.dataset release`, `release.py`): loader only, no model yet
 
 The visual-search training set built by get_datasets, read from a frozen release folder
-(`--cfg.release-dir`, default `datasets/visual_search/search_release/basic-v1`; the spec is the
+(`--cfg.release-dir`, default `datasets/visual_search/search_release/basic-v4`; the spec is the
 folder's `README.md`). The cue of a trial is its **text** (`batch["text"]`, a list of str); there
 is no class index. The search model has no text encoder yet, so building a model on the release
 is refused; only the loaders exist.
@@ -233,7 +233,7 @@ Task config, `--cfg.<name>` (dashes, e.g. `--cfg.presence-loss ce`):
 |---|---|---|
 | `model_repo` | required | the foveated backbone |
 | `dataset` | `coco_search18` | `release` = the curated release (`release_dir`); loader only so far |
-| `release_dir` | `.../search_release/basic-v1` | the release folder |
+| `release_dir` | `.../search_release/basic-v4` | the release folder |
 | `visual_prompts` | False | samples carry `vp_feat` / `vp_cov` / `vp_valid` (release with visual prompts; COCO-Search18: eval only) |
 | `retina` | None | a multi-retina backbone is used through this one retina (fixed for training and eval), by name, e.g. `cmf0.75_res65_cps6`; required for such a backbone, refused otherwise. The same option exists for `ade20k` and `in1k` |
 | `condition` | `both` | `tp` = target-present only (no presence head) |

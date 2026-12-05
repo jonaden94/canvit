@@ -260,6 +260,21 @@ class SearchRunTask:
             optim={"head": head, "policy": policy},
         )
 
+    def bptt_for(self, *, frozen: bool):
+        """The BPTT regime when ``--spec.train-backbone`` flips (``cli._apply_overrides``); None = the generic rule
+        (``fixed_horizon_bptt``: 'none' when frozen). Prompt-cued search with a frozen backbone and no prompt input
+        to it (no AdaLN, no prompt tokens) keeps ``prompt.bptt_chunk`` (Jonathan 2026-12-04, exp48 frozen arm): its
+        training episodes have a random length with no cap, and 'none' runs one backward per episode, so the head
+        and policy graphs of every glimpse stay alive (3.4 GB per glimpse at batch 32, out of memory at 24 glimpses).
+        Chunks free them; the gradients are the same (the head never feeds a later glimpse) and the frozen backbone
+        records no graph (none of its parameters or inputs requires grad). With AdaLN or prompt tokens it would:
+        the prompt modules would then get gradients through the frozen backbone, a different run, so 'none'."""
+        from canvit.harness.spec import BpttSpec
+        p = self.cfg.prompt
+        if not (frozen and self._prompt_mode and p.bptt_chunk is not None and not p.adaln and p.tokens == "none"):
+            return None
+        return BpttSpec(mode="chunked", chunk_size=p.bptt_chunk, horizon=self.cfg.n_timesteps)
+
     def _task_schedule(self):
         """The task groups' LR schedule after the warmup (``--cfg.lr-schedule``): ``cosine`` (Haoze) decays to 0 at
         ``max_steps``; ``constant`` holds the peak (the policy's schedule)."""
@@ -285,7 +300,7 @@ class SearchRunTask:
         sched = self._task_schedule()  # backbone and heads: --cfg.lr-schedule
         # The training length is not this horizon: bind() hands each step's own length to the engine
         # (``BoundSearchTask.rollout_length``, ``_train_length``), also when --spec.train-backbone False rebuilds
-        # the BPTT spec (mode 'none').
+        # the BPTT spec (``bptt_for``).
         return TrainSpec(
             train_backbone=True, train_head=True, train_policy=True, task_weight=1.0, policy_weight=1.0,
             task_grad_to_backbone=True, policy_grad_to_backbone=False,

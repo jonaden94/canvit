@@ -420,7 +420,11 @@ def _apply_overrides(task: Any, spec: TrainSpec, over: dict, *, lr: float, wd: f
         # continue_prob), which fixed_horizon_bptt cannot express, so re-deriving it on a
         # no-op override would quietly replace distill's training regime.
         if spec.train_backbone != was_train_backbone:
-            spec = replace(spec, bptt=fixed_horizon_bptt(
+            # Optional task hook (prompt-cued search keeps its chunks with a frozen backbone);
+            # None or absent => the fixed-horizon rule.
+            own = getattr(task, "bptt_for", None)
+            bptt = own(frozen=not spec.train_backbone) if own is not None else None
+            spec = replace(spec, bptt=bptt or fixed_horizon_bptt(
                 frozen=not spec.train_backbone, horizon=horizon,
                 chunk_size=getattr(task.cfg, "bptt_chunk_size", 0)))
     # ade20k/in1k carry the policy config on the task (passed in); distill keeps it

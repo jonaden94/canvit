@@ -113,7 +113,9 @@ class BpttSpec:
     trainable. Keeping a graph over a frozen backbone changes no number and holds
     activations for the entire rollout. ``check_spec`` warns if you do it; the config path
     (``fixed_horizon_bptt``, used by every task's ``default_spec`` AND by ``resolve_spec``)
-    enforces it for you, so this can only be reached by hand-building a ``TrainSpec``.
+    enforces it for you, so this can only be reached by hand-building a ``TrainSpec``. Exception:
+    a task hook (``bptt_for``, prompt-cued search, 2026-12-04) chunks a frozen run whose head and
+    policy graphs over a long random-length episode would not fit: same gradients, less memory.
 
     Chunk length is otherwise free: ``horizon`` need NOT be divisible by ``chunk_size``.
     ``run_rollout`` flushes the trailing partial chunk and every chunk normalises by

@@ -441,3 +441,56 @@ def test_train_length_one_is_refused_with_a_policy():
     task = _TinyPromptTask(_cfg(train_timesteps=1), rl=_rl(reward="fractional"))
     with pytest.raises(ValueError, match="at least 2 glimpses"):
         _run(task, n_steps=1)
+
+
+
+def test_frozen_backbone_keeps_chunked_bptt(monkeypatch):
+    """--spec.train-backbone False on prompt-cued search without AdaLN and prompt tokens keeps chunks of
+    ``prompt.bptt_chunk`` (Jonathan 2026-12-04, the exp48 frozen arm: memory no longer grows with the episode
+    length); with AdaLN or tokens, or without chunks, 'none' as before. One step over a 6-glimpse episode (3 chunks)
+    from the same weights: the gradients equal mode 'none' up to fp32 summation order (measured 2e-7 of each
+    tensor's max; later steps drift as far as after a 2e-7 nudge of 'none' itself, 2026-12-04), and the backbone
+    records no graph."""
+    from canvit.harness.cli import SpecOverrides, resolve_spec
+    from canvit.search.task import BoundSearchTask
+    over = SpecOverrides(train_backbone=False, task_grad_to_backbone=False)
+
+    def spec_of(**kw):
+        return resolve_spec(_TinyPromptTask(_cfg(**kw), rl=_rl()), "default", 4e-4, 1e-4, over)
+    bptt = spec_of(adaln=False, tokens="none").bptt
+    assert (bptt.mode, bptt.chunk_size) == ("chunked", 2)
+    for kw in ({}, {"adaln": False, "tokens": "1x1"}, {"adaln": False, "tokens": "none", "bptt_chunk": None}):
+        assert spec_of(**kw).bptt.mode == "none"
+
+    def grads_of(mode):
+        task = _TinyPromptTask(_cfg(adaln=False, tokens="none", train_timesteps=6), rl=_rl(reward="fractional"))
+        spec = resolve_spec(task, "default", 4e-4, 1e-4, over)
+        spec = replace(spec, bptt=replace(spec.bptt, mode=mode))
+        grads, backbone_graph = [], []
+        clip, fg = torch.nn.utils.clip_grad_norm_, BoundSearchTask.forward_glimpse
+
+        def record(params, *a, **k):  # the model's clip call, then the policy's
+            params = list(params)
+            grads.append([q.grad.clone() for q in params if q.grad is not None])
+            return clip(params, *a, **k)
+
+        def forward_glimpse(self, **k):
+            out = fg(self, **k)
+            backbone_graph.append(out.readout.requires_grad or out.state.canvas.requires_grad)
+            return out
+        monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", record)
+        monkeypatch.setattr(BoundSearchTask, "forward_glimpse", forward_glimpse)
+        settings = RunSettings(n_steps=1, eval_every=0, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu",
+                               tracker="none")
+        run(task=task, spec=spec, settings=settings)
+        monkeypatch.undo()
+        return grads, backbone_graph
+
+    g_none, _ = grads_of("none")
+    g_chunk, backbone_graph = grads_of("chunked")
+    assert len(backbone_graph) == 6 and not any(backbone_graph)
+    assert len(g_none) == len(g_chunk) == 2
+    for a, b in zip(g_none, g_chunk):
+        assert len(a) == len(b) > 100
+        for x, y in zip(a, b):
+            assert ((x - y).abs().max() / x.abs().max().clamp_min(1e-30)).item() < 1e-5

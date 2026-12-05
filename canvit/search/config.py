@@ -119,9 +119,10 @@ class PromptConfig:
     """Optional separate LRs (backbone; heads incl. the prompt modules; policy). None = ``peak_lr``, the ONE LR of
     all groups by default (decision 6). See the comment in ``SearchRunTask._prompt_spec``."""
     bptt_chunk: int | None = 2
-    """PROPOSAL (memory). The backbone trains through the rollout in chunks of this many glimpses (truncated
+    """Decided (Jonathan 2026-12-04: 2 in both exp48 arms). The backbone trains through the rollout in chunks of this many glimpses (truncated
     BPTT, as distill); None = one graph over all ``n_timesteps`` glimpses (did not fit a V100-32GB at batch 16 with
-    10 glimpses)."""
+    10 glimpses). A frozen backbone without AdaLN and prompt tokens keeps the chunks too (``SearchRunTask.bptt_for``):
+    then they only free the head and policy graphs."""
     train_timesteps: int | None = None
     """Glimpses per TRAINING episode (validation keeps ``n_timesteps``; owner 2026-11-26). None = a random length per
     batch, canvit's distill paradigm unchanged: chunks of 2 glimpses, after each chunk continue with probability
@@ -155,7 +156,7 @@ class SearchConfig:
     """``coco_search18``: the class-cued COCO-Search18 path (``data_root``, ``split``, ``condition``).
     ``release``: a curated search release of get_datasets (``release_dir``; ``release.py``): text-cued
     trials, half of them target-absent; its training order is fixed by (``seed``, epoch, position)."""
-    release_dir: Path = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v1")
+    release_dir: Path = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v4")
     """``dataset='release'``: the release folder (its ``README.md`` is the spec). A new release = a new folder."""
     visual_prompts: bool = False
     """Samples also carry the trial's visual prompt (``vp_feat`` [14, 768], ``vp_cov`` [14], ``vp_valid``; spec

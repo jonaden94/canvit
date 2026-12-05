@@ -2,7 +2,10 @@
 releases: ``basic-v1/sampler.py`` (sha256 7054868f2b3f33acaa6e6406fc1cccbcccb75013caec72debe11a8536977eda6,
 release commit d0cf175); since 2026-11-27 get_datasets 14c6fc6's = ``basic-v2/sampler.py`` (sha256
 ae6c4767aa09f0dca88e70b9f1db01b03ec8053b974b6df9b3bb7444e7285881), which is basic-v1's plus the ``vp_*`` parts
-(visual prompts) and ``source_match`` (on from basic-v3; read from the release's meta.json ``sampler_defaults``).
+(visual prompts) and ``source_match`` (on from basic-v3; read from the release's meta.json ``sampler_defaults``);
+since 2026-12-04 ``basic-v4/sampler.py`` (sha256 f8e76d15286596cbe90900ec614e45a48ae62ef08c0f4ab6cdbf3ff2d10e5c42,
+release commit c895521), which adds ``isa.parquet`` to the blocking of implicit negatives (a no-op for releases
+without that file, i.e. basic-v1 to basic-v3) and ``min_rel_side`` (default 0 = off).
 The releases' spec (README section 4) says: port it as it is. Changes, all marked ``# canvit:``:
 - each epoch row also carries ``image_idx`` (the row of ``images.parquet``, as the releases'
   ``reference/epoch_*.parquet`` do): present rows from ``examples.image_idx``, absent rows from
@@ -35,6 +38,8 @@ donor present trial wherever the prompt has negatives from that source (explicit
 implicit ones if the source is complete), else uniformly from all negatives as above. Absent pictures then follow the
 source mix of the class's present pictures, so the look of a source (e.g. V3Det web photos vs EntitySeg scenes) is no
 cue for present / absent.
+min_rel_side (default 0 = all): targets whose longer side is below this fraction of the picture's longer side are
+never drawn (column rel_side; from the release after basic-v3 on).
 
 Text options (all off by default; user 2026-11-24, for ablations): synonym_p = probability that a trial's text is
 replaced by a random synonym of its prompt (the normalised labels of all sources on the node); definition_p =
@@ -75,9 +80,9 @@ def fill(count, draws, r):
 
 class SearchSampler:
     def __init__(self, index_dir, K=300, r=2, absent=0.5, synonym_p=0.0, definition_p=0.0, template=None,
-                 definition_heldout=False, source_match=False):
+                 definition_heldout=False, source_match=False, min_rel_side=0.0):
         self.K, self.r, self.absent = K, r, absent
-        self.source_match = source_match
+        self.source_match, self.min_rel_side = source_match, min_rel_side
         self.synonym_p, self.definition_p, self.template = synonym_p, definition_p, template
         rd = lambda n, **kw: pd.read_parquet(f'{index_dir}/{n}.parquet', **kw)  # noqa: E731
         self.ex = rd('examples')
@@ -111,6 +116,8 @@ class SearchSampler:
         self.node_of = nodes['node'].to_numpy()
         a = rd('ancestors')
         self.anc = a.groupby('node_code')['anc_code'].apply(list).to_dict()
+        if Path(f'{index_dir}/isa.parquet').exists():  # a kind of x outside the tree blocks x too (not for explicit)
+            a = pd.concat([a, rd('isa')])
         self.desc = a.groupby('anc_code')['node_code'].apply(list).to_dict()
         v = rd('val')
         v = v[~v['present']]
@@ -154,11 +161,12 @@ class SearchSampler:
         cls, ci = np.unique(ex['class'].to_numpy(), return_inverse=True)
         cell = ex['cell'].to_numpy().astype(int)
         cnt = np.zeros((len(cls), 9))
-        np.add.at(cnt, (ci, cell), 1)
+        use = ex['rel_side'].to_numpy() >= self.min_rel_side if self.min_rel_side > 0 else np.ones(len(ex), bool)
+        np.add.at(cnt, (ci[use], cell[use]), 1)
         n = cnt.sum(1)
         alloc = np.array([fill(c, min(k, self.K), self.r) for c, k in zip(cnt, n)])
         per = np.divide(alloc, cnt, out=np.zeros_like(alloc), where=cnt > 0)
-        return per[ci, cell]
+        return per[ci, cell] * use
 
     # --- negatives -------------------------------------------------------------------------------------------
     def has_negatives(self, x):
