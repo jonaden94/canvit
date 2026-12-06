@@ -542,6 +542,8 @@ class SearchRunTask:
             for i in MATH_SDPA_BLOCKS:
                 model.canvit.backbone.blocks[i].attn.math_sdpa = True
             log.info("backbone blocks %s: self-attention on the math SDPA kernel", list(MATH_SDPA_BLOCKS))
+        if self._prompt_mode and p.optim_group == "backbone" and not spec.train_backbone:
+            raise ValueError("--cfg.prompt.optim-group backbone needs a trained backbone (--spec.train-backbone)")
         groups: dict[str, list] = {}
         if spec.train_backbone:
             groups["backbone"] = list(model.canvit.parameters())
@@ -551,7 +553,8 @@ class SearchRunTask:
                 for name in ("prompt", "head_cond", "scene"):
                     m = getattr(model, name, None)
                     if m is not None:
-                        groups["head"] += [q for q in m.parameters() if q.requires_grad]
+                        group = "backbone" if name == "prompt" and p.optim_group == "backbone" else "head"
+                        groups[group] += [q for q in m.parameters() if q.requires_grad]
         if spec.train_policy:
             assert joint is not None
             groups["policy"] = joint.policy_parameters()  # actor (+ SAC critics)

@@ -118,6 +118,12 @@ class PromptConfig:
     policy_lr: float | None = None
     """Optional separate LRs (backbone; heads incl. the prompt modules; policy). None = ``peak_lr``, the ONE LR of
     all groups by default (decision 6). See the comment in ``SearchRunTask._prompt_spec``."""
+    optim_group: Literal["head", "backbone"] = "head"
+    """The optimizer group of the prompt modules (``model.prompt``: the AdaLN modulations, the text projection, the
+    prompt token's encoder): 'head' = the heads' LR (as exp48); 'backbone' = the backbone's LR, weight decay and
+    schedule (needs a trained backbone). The FiLM ``head_cond`` stays with the heads either way. exp48-ft
+    (2026-12-05): the AdaLN at the heads' LR 4e-4 kept ft from learning and grew block 0's input ~3,000x; at the
+    backbone's 1e-5 ft learned below frozen's loss (canvit_claude/canvit/search/release_v4/plan.md section 0)."""
     bptt_chunk: int | None = 2
     """Decided (Jonathan 2026-12-04: 2 in both exp48 arms). The backbone trains through the rollout in chunks of this many glimpses (truncated
     BPTT, as distill); None = one graph over all ``n_timesteps`` glimpses (did not fit a V100-32GB at batch 16 with

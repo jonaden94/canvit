@@ -544,3 +544,30 @@ def test_block0_attention_on_math_when_gradients_pass_through_the_backbone(promp
     flags = [b.attn.math_sdpa for b in model.canvit.backbone.blocks]
     assert MATH_SDPA_BLOCKS == (0,)
     assert flags == [want] + [False] * (len(flags) - 1)
+
+
+def test_prompt_modules_in_the_backbone_group():
+    """--cfg.prompt.optim-group backbone: the prompt modules (``model.prompt``) train with the backbone's LR, the
+    FiLM ``head_cond`` stays with the heads, every trainable parameter is in exactly one group (D5 option 2a, the
+    setup of the exp48-ft 2000-step check, job 17790550); with a frozen backbone it is refused."""
+    from canvit.harness.loop import apply_requires_grad
+    from canvit.harness.optim import build_optimizer_and_scheduler
+    task = _TinyPromptTask(_cfg(optim_group="backbone", backbone_lr=1e-5, head_lr=4e-4), rl=_rl())
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    spec = task.default_spec()
+    apply_requires_grad(model=model, head=head, joint=joint, spec=spec)
+    groups = task.trainable_param_groups(model=model, head=head, joint=joint, spec=spec)
+    ids = [id(q) for g in groups.values() for q in g]
+    assert len(ids) == len(set(ids)), "a parameter in two groups"
+    trainable = {id(q) for q in list(model.parameters()) + list(joint.scorer.parameters()) if q.requires_grad}
+    assert trainable == set(ids), "a trainable parameter in no group"
+    prompt_ids = {id(q) for q in model.prompt.parameters() if q.requires_grad}
+    assert prompt_ids and prompt_ids <= {id(q) for q in groups["backbone"]}
+    assert {id(q) for q in model.head_cond.parameters()} <= {id(q) for q in groups["head"]}
+    opt, _ = build_optimizer_and_scheduler(spec, groups)
+    lr_of = {id(q): g["initial_lr"] for g in opt.param_groups for q in g["params"]}
+    assert all(lr_of[i] == pytest.approx(1e-5) for i in prompt_ids)
+    with pytest.raises(ValueError, match="needs a trained backbone"):
+        task.trainable_param_groups(model=model, head=head, joint=joint, spec=_frozen(spec))
