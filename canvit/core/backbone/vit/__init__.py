@@ -1,5 +1,6 @@
 """Self-contained ViT backbone for CanViT."""
 
+import contextlib
 import logging
 import math
 from typing import NamedTuple
@@ -7,6 +8,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from canvit.core.rope import RoPE, rope_apply_with_prefix
 
@@ -73,6 +75,16 @@ class SelfAttention(nn.Module):
 
     _bias_mask: Tensor
 
+    math_sdpa: bool = False
+    """Run this layer's attention on the math SDPA kernel (all its calls, forward and backward). Set by the search
+    task on backbone block 0 when gradients pass through the backbone (``search.task.MATH_SDPA_BLOCKS``): exp38's
+    block-0 logits reach ~1e9, and the flash and memory-efficient backwards are then wrong by orders of magnitude
+    (canvit_claude/canvit/search/release_v4/plan.md, sections 0 and 4). Not a parameter, not saved."""
+
+    def _sdpa(self, q: Tensor, k: Tensor, v: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+        with sdpa_kernel([SDPBackend.MATH]) if self.math_sdpa else contextlib.nullcontext():
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
+
     def _qkv(self, x: Tensor, rope: RoPE | None) -> tuple[Tensor, Tensor, Tensor]:
         """q, k, v [B, H, N, D_h]; RoPE on q and k when given (prefix tokens unrotated)."""
         B, N, D = x.shape
@@ -90,9 +102,9 @@ class SelfAttention(nn.Module):
         B, N, D = x.shape
         q, k, v = self._qkv(x, rope)
         if key_mask is None:
-            out = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+            out = self._sdpa(q, k, v)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask[:, None, None, :], scale=self.scale)
+            out = self._sdpa(q, k, v, attn_mask=key_mask[:, None, None, :])
         return self.proj(out.transpose(1, 2).reshape(B, N, D))
 
     def forward_with_readers(self, x: Tensor, rope: RoPE, readers: Tensor) -> tuple[Tensor, Tensor]:
@@ -102,10 +114,9 @@ class SelfAttention(nn.Module):
         B, N, D = x.shape
         K = readers.shape[1]
         q, k, v = self._qkv(x, rope)
-        out_x = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+        out_x = self._sdpa(q, k, v)
         q_r, k_r, v_r = self._qkv(readers, None)
-        out_r = F.scaled_dot_product_attention(
-            q_r, torch.cat([k, k_r], dim=2), torch.cat([v, v_r], dim=2), scale=self.scale)
+        out_r = self._sdpa(q_r, torch.cat([k, k_r], dim=2), torch.cat([v, v_r], dim=2))
         return (self.proj(out_x.transpose(1, 2).reshape(B, N, D)),
                 self.proj(out_r.transpose(1, 2).reshape(B, K, D)))
 
@@ -171,7 +182,7 @@ class ViTBlock(nn.Module):
         assert not self.modulated, "isolated policy tokens are not implemented for modulated blocks"
         B, N, D = x.shape
         q, k, v = self.attn._qkv(self.norm1(x), rope)
-        a = F.scaled_dot_product_attention(q, k, v, scale=self.attn.scale)
+        a = self.attn._sdpa(q, k, v)
         x = x + self.ls1(self.attn.proj(a.transpose(1, 2).reshape(B, N, D)))
         return x + self.ls2(self.mlp(self.norm2(x))), k, v
 

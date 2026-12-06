@@ -45,6 +45,12 @@ log = logging.getLogger(__name__)
 POLICY_FEATURE_GROUPS: tuple[str, ...] = ("ln_feat",)  # the plain canvas, no handcrafted maps
 ALL_RETINAS = "all"  # --cfg.retina: use a multi-retina backbone through every retina
 TRAIN_LENGTH_UNIT = 2  # prompt-cued search's random training length grows in distill's chunks of 2 glimpses
+# Backbone blocks whose attention runs on the math SDPA kernel when gradients pass through the backbone
+# (``SelfAttention.math_sdpa``). exp38's block 0 has q/k row norms 3e3-8e4 (logits ~1e9); there the flash backward
+# was wrong by ~1e7 in exp48-ft once block 0's AdaLN had grown, and the memory-efficient one gives 1e21 / NaN
+# (canvit_claude/canvit/search/release_v4/plan.md, sections 0 and 4). Block 0 only: +2 % step time, where
+# math in every block costs +36 %. A property of this base model: check another checkpoint's q/k norms.
+MATH_SDPA_BLOCKS = (0,)
 
 
 def _canvas_hidden(model: Any, state: RecurrentState, canvas_grid: int) -> Tensor:
@@ -531,6 +537,11 @@ class SearchRunTask:
                            torch.backends.cuda.enable_cudnn_sdp):
                 enable(False)
             log.warning("V100: scaled_dot_product_attention restricted to the math kernel for this run")
+        p = self.cfg.prompt
+        if spec.train_backbone or (self._prompt_mode and (p.adaln or p.tokens != "none")):
+            for i in MATH_SDPA_BLOCKS:
+                model.canvit.backbone.blocks[i].attn.math_sdpa = True
+            log.info("backbone blocks %s: self-attention on the math SDPA kernel", list(MATH_SDPA_BLOCKS))
         groups: dict[str, list] = {}
         if spec.train_backbone:
             groups["backbone"] = list(model.canvit.parameters())

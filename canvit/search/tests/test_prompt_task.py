@@ -524,3 +524,23 @@ def test_coco_test_part_text_and_category_options(fake_cs18):  # noqa: F811
                         step=0)
     assert sum(out[f"text/n_trials_cat{c.replace(' ', '_')}"] for c in classes) == 20
     assert "text/found_cell_t2_random_catbottle" in out
+
+
+@pytest.mark.parametrize("prompt, frozen, want", [
+    ({}, False, True),                                 # exp48-ft: backbone fine-tuned
+    ({"adaln": False, "tokens": "none"}, True, False),  # exp48-frozen: no gradient reaches the backbone
+    ({"adaln": True}, True, True),                      # frozen backbone, but the AdaLN gets gradients through it
+])
+def test_block0_attention_on_math_when_gradients_pass_through_the_backbone(prompt, frozen, want):
+    """``MATH_SDPA_BLOCKS`` (block 0) switch to the math SDPA kernel exactly when gradients pass through the
+    backbone; every other block keeps the default kernels (exp48-ft's exploding block-0 backward, plan.md 0)."""
+    from canvit.search.task import MATH_SDPA_BLOCKS
+    task = _TinyPromptTask(_cfg(**prompt), rl=_rl())
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    spec = _frozen(task.default_spec()) if frozen else task.default_spec()
+    task.trainable_param_groups(model=model, head=head, joint=joint, spec=spec)
+    flags = [b.attn.math_sdpa for b in model.canvit.backbone.blocks]
+    assert MATH_SDPA_BLOCKS == (0,)
+    assert flags == [want] + [False] * (len(flags) - 1)
