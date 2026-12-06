@@ -494,3 +494,33 @@ def test_frozen_backbone_keeps_chunked_bptt(monkeypatch):
         assert len(a) == len(b) > 100
         for x, y in zip(a, b):
             assert ((x - y).abs().max() / x.abs().max().clamp_min(1e-30)).item() < 1e-5
+
+
+def test_coco_test_part_text_and_category_options(fake_cs18):  # noqa: F811
+    """Zero-shot test options (2026-12-06): --cfg.coco-part trainval reads train + valid pairs (default valid: the
+    records as before); --cfg.coco-text replaces only the named categories' text; unknown categories and training
+    with either option are refused; prompt-cued evaluation returns the per-category keys."""
+    from canvit.search.data import coco_search18_classes, load_records, make_search_loaders, make_search_val_loader
+    root, _ = fake_cs18
+    cfg = replace(_cfg(visual_share=0.0), dataset="coco_search18", data_root=root, eval_policies=("random",))
+    classes = coco_search18_classes(root)
+    valid = load_records(cfg, "valid", classes)
+    assert make_search_val_loader(cfg)[0].dataset.records == valid
+    tv = make_search_val_loader(replace(cfg, coco_part="trainval"))[0].dataset.records
+    assert tv == load_records(cfg, "train", classes) + valid and len(tv) == 20
+    mapped = make_search_val_loader(replace(cfg, coco_text={"bottle": "glass bottle"}))[0].dataset.records
+    assert [r.text for r in mapped] == [("glass bottle" if r.text == "bottle" else r.text) for r in valid]
+    assert [r.target for r in mapped] == [r.target for r in valid] and any(r.text == "glass bottle" for r in mapped)
+    with pytest.raises(ValueError, match="not COCO-Search18 categories"):
+        make_search_val_loader(replace(cfg, coco_text={"bottles": "x"}))
+    class_cued = replace(cfg, prompt=PromptConfig())
+    for bad in (dict(coco_part="trainval"), dict(coco_text={"tv": "television"})):
+        with pytest.raises(ValueError, match="evaluation"):
+            make_search_loaders(replace(class_cued, **bad))
+    task = _TinyPromptTask(replace(cfg, coco_part="trainval"), rl=_rl())
+    task.build_val_loader = SearchRunTask.build_val_loader.__get__(task)  # the real COCO val loader
+    model, head = task.build_model(torch.device("cpu"))
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                        step=0)
+    assert sum(out[f"text/n_trials_cat{c.replace(' ', '_')}"] for c in classes) == 20
+    assert "text/found_cell_t2_random_catbottle" in out

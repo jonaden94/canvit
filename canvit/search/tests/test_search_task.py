@@ -551,3 +551,23 @@ def test_efference_copy_with_saccade_cost_trains_and_validation_reports_saccade_
         assert all(0.0 <= v <= 2 * 2 ** 0.5 for v in lens)            # a distance inside the [-1, 1] square
         assert abs(out[f"saccade_len_{p}"] - sum(lens) / len(lens)) < 1e-9
     assert out["saccade_len_random"] > 0
+
+
+def test_coco_per_category_metrics_go_to_jsonl_not_to_the_tracker(fake_cs18, tmp_path):
+    """COCO-Search18 validation also counts the last glimpse per category (keys ``..._cat<name>``, 2026-12-06):
+    they add up to the overall values; class-cued runs keep them in eval.jsonl only (no extra W&B panels)."""
+    import json
+    root, _ = fake_cs18
+    task = _TinyTask(replace(_cfg(root, viz_every=0, eval_policies=("random",)), limit_val_batches=None), rl=_rl())
+    model, head = task.build_model(torch.device("cpu"))
+    model.canvit.eval()
+    a = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                      step=0, run_dir=tmp_path)
+    full = json.loads((tmp_path / "eval.jsonl").read_text().splitlines()[-1])
+    assert not any("_cat" in k for k in a)
+    cats = [c.replace(" ", "_") for c in task._classes()]
+    assert "potted_plant" in cats
+    n = {c: full[f"n_trials_cat{c}"] for c in cats}
+    assert sum(n.values()) == 8  # 4 present + 4 absent valid pairs
+    for k in ("presence_acc_t2_random", "correct_found_t2_random", "correct_hit_cell_t2_random"):
+        assert sum(full[f"{k}_cat{c}"] * n[c] for c in cats) / 8 == pytest.approx(full[k]), k

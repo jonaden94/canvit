@@ -173,6 +173,14 @@ class SearchConfig:
     """``both`` (Haoze's default): every target-present AND every target-absent (image, cue)
     pair, about 50/50; adds the presence readout and its loss. ``tp``: target-present only.
     All images live in ``data_root/images/`` (the restructured layout, see ``data.py``)."""
+    coco_part: Literal["valid", "trainval"] = "valid"
+    """Evaluation on COCO-Search18 only (``harness.evaluate``): the pairs to evaluate. ``valid``: the split's valid
+    pairs (training-time validation reads these). ``trainval``: train + valid pairs, the zero-shot test of a model
+    that never trained on COCO-Search18 (the curated release holds out all its pictures). Training refuses
+    ``trainval``."""
+    coco_text: dict[str, str] = field(default_factory=dict)
+    """Evaluation on COCO-Search18 only: the text prompt of these categories instead of the category name, e.g.
+    ``--cfg.coco-text mouse "computer mouse"``. Keys must be COCO-Search18 categories. Empty = the names."""
     scene_size: int = 512
     """Square scene side in px; the 1680x1050 images are letterboxed into it."""
     aug: SearchAugConfig = field(default_factory=SearchAugConfig)

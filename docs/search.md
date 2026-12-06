@@ -135,7 +135,12 @@ Owner decisions of 2026-11-26, revised 2026-12-02 (tokens, input scale, cell met
   the mean over retinas of the mean over types. A beta-conditioned saccade cost appends beta to the policy's FiLM
   input after the prompt vector's projection (needs `--cfg.prompt.condition-policy`, on by default).
 - **COCO-Search18 zero-shot test:** `harness.evaluate search` with `--cfg.dataset coco_search18 --cfg.data-root
-  .../coco_search18_nopadding`: text = the category name, visual = the release's `vp_test` prompt.
+  .../coco_search18_nopadding`: text = the category name, visual = the release's `vp_test` prompt. Evaluation-only
+  options (training refuses them): `--cfg.coco-part trainval` (train + valid pairs; the release holds out every
+  COCO-Search18 picture, so both are zero-shot; default `valid`) and `--cfg.coco-text mouse "computer mouse"` (another
+  text for the named categories). COCO-Search18 validation also reports the last glimpse per category
+  (`..._cat<name>`, e.g. `found_t9_policy_catpotted_plant`, `n_trials_cat<name>`; in the returned metrics for
+  prompt-cued models, in `eval.jsonl` only for class-cued runs).
 - **DDP** on the release (2026-11-26, 2x A100 test job 17581598): ranks train on disjoint shares of each epoch,
   parameters stay identical, every trainable parameter gets a gradient tensor each step (zero where the rank's
   batch does not use it). A resume is data-exact (the same trials), not RNG-exact (augmentation, fixation sampling

@@ -299,6 +299,9 @@ def make_search_loaders(cfg: SearchConfig) -> tuple[DataLoader, DataLoader, list
     if cfg.visual_prompts or cfg.prompt.cue == "prompt":
         raise ValueError("COCO-Search18 has visual prompts for the zero-shot TEST only (the release's vp_test); "
                          "training on it with --cfg.visual-prompts is refused. Evaluate with harness.evaluate.")
+    if cfg.coco_part != "valid" or cfg.coco_text:
+        raise ValueError("--cfg.coco-part / --cfg.coco-text are for evaluation (harness.evaluate) only: training "
+                         "validates on the valid pairs with the category names")
     classes = coco_search18_classes(cfg.data_root)
     train = SearchDataset(load_records(cfg, "train", classes), scene_size=cfg.scene_size, aug=cfg.aug)
     val = SearchDataset(load_records(cfg, "valid", classes), scene_size=cfg.scene_size, aug=None)
@@ -310,8 +313,18 @@ def make_search_loaders(cfg: SearchConfig) -> tuple[DataLoader, DataLoader, list
 
 
 def make_search_val_loader(cfg: SearchConfig) -> tuple[DataLoader, list[str]]:
+    """The evaluation loader: ``cfg.coco_part``'s pairs (train pairs first, then valid), each category's text
+    replaced by ``cfg.coco_text`` (after the visual prompts, which are chosen by category)."""
     classes = coco_search18_classes(cfg.data_root)
-    recs, vp = _with_test_prompts(cfg, load_records(cfg, "valid", classes))
+    unknown = set(cfg.coco_text) - set(classes)
+    if unknown:
+        raise ValueError(f"--cfg.coco-text: {sorted(unknown)} are not COCO-Search18 categories {classes}")
+    parts = ("train", "valid") if cfg.coco_part == "trainval" else ("valid",)
+    recs = [r for part in parts for r in load_records(cfg, part, classes)]
+    recs, vp = _with_test_prompts(cfg, recs)
+    if cfg.coco_text:
+        from dataclasses import replace
+        recs = [replace(r, text=cfg.coco_text.get(r.text, r.text)) for r in recs]
     val = SearchDataset(recs, scene_size=cfg.scene_size, aug=None, visual_prompts=vp)
     return (DataLoader(val, batch_size=cfg.eval_batch_size, shuffle=False, num_workers=cfg.num_workers,
                        pin_memory=True, collate_fn=collate_search), classes)

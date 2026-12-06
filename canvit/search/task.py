@@ -1026,10 +1026,12 @@ class SearchRunTask:
         keys = ("kl", "tpos", "tneg", "fpos", "sac", *crit, *(f"correct_{c}" for c in crit))
         sums = {p: {k: [0.0] * T for k in keys} for p in policies}
         n_tp = n_ta = 0
-        # Release val only (batch["band"]): the last glimpse's metrics per class-size band (release spec 5).
-        from .release import BANDS
-        band_sums = {p: [dict.fromkeys(("n", "n_tp", "presence_ok", *crit, *(f"correct_{c}" for c in crit)), 0.0)
-                         for _ in BANDS] for p in policies}
+        # The last glimpse's metrics per group (``_val_groups``, set by the first batch): release val per class-size
+        # band (batch["band"], release spec 5); COCO-Search18 per category (batch["target"]).
+        gkey: str | None = None
+        gnames: tuple[str, ...] = ()
+        gtag = ""
+        band_sums: dict[str, list[dict]] = {}
         has_bands = False
         has_presence = False
         do_viz = run_dir is not None and bool(self.cfg.viz_every) and step % self.cfg.viz_every == 0
@@ -1045,6 +1047,11 @@ class SearchRunTask:
                     batch = self._prompt_rows(batch, prompt_type)
                     if batch is None:
                         continue
+                if gkey is None and (groups := self._val_groups(batch)) is not None:
+                    gkey, gnames, gtag = groups
+                    band_sums = {p: [dict.fromkeys(("n", "n_tp", "presence_ok", *crit,
+                                                    *(f"correct_{c}" for c in crit)), 0.0) for _ in gnames]
+                                 for p in policies}
                 images = batch["image"].to(device)
                 targets = resolve_cue(model, self._cue_of(batch, device, model, prompt_type))  # no grad: once
                 boxes = batch["boxes"].to(device)
@@ -1087,9 +1094,9 @@ class SearchRunTask:
                         s["tpos"][t] += (said & present).float().sum().item()
                         s["tneg"][t] += (~said & ~present).float().sum().item()
                         s["fpos"][t] += (said & ~present).float().sum().item()
-                    if "band" in batch:
+                    if gkey is not None and gkey in batch:
                         has_bands = True
-                        self._accumulate_bands(band_sums[p], batch["band"].to(device), present=present,
+                        self._accumulate_bands(band_sums[p], batch[gkey].to(device), present=present,
                                                pres=pres[T - 1], chk=chk, reached=reached, crit=crit, last=T - 1)
                     if record:
                         try:  # a diagnostic: a plotting failure must never abort validation
@@ -1132,22 +1139,38 @@ class SearchRunTask:
         band_keys: list[str] = []
         if has_bands:
             for p in policies:
-                for name, bs in zip(BANDS, band_sums[p]):
+                for name, bs in zip(gnames, band_sums[p]):
                     for c in crit:
-                        full[f"{c}_t{T - 1}_{p}_band{name}"] = bs[c] / max(bs["n_tp"], 1)
-                        full[f"correct_{c}_t{T - 1}_{p}_band{name}"] = bs[f"correct_{c}"] / max(bs["n"], 1)
+                        full[f"{c}_t{T - 1}_{p}_{gtag}{name}"] = bs[c] / max(bs["n_tp"], 1)
+                        full[f"correct_{c}_t{T - 1}_{p}_{gtag}{name}"] = bs[f"correct_{c}"] / max(bs["n"], 1)
                     if has_presence:
-                        full[f"presence_acc_t{T - 1}_{p}_band{name}"] = bs["presence_ok"] / max(bs["n"], 1)
-                    full[f"n_trials_band{name}"] = bs["n"]
-            band_keys = [k for k in full if "_band" in k and k.split("_t")[0] in ("found", "found_cell",
-                                                                                  "correct_found", "presence_acc",
-                                                                                  "n")]
+                        full[f"presence_acc_t{T - 1}_{p}_{gtag}{name}"] = bs["presence_ok"] / max(bs["n"], 1)
+                    full[f"n_trials_{gtag}{name}"] = bs["n"]
+            # Bands go to the tracker; categories only in prompt-cued search, where COCO-Search18 is the zero-shot
+            # test (eval only), so class-cued training runs keep them in eval.jsonl and get no extra W&B panels.
+            if gtag == "band" or self._prompt_mode:
+                band_keys = [k for k in full if f"_{gtag}" in k and k.split("_t")[0] in ("found", "found_cell",
+                                                                                        "correct_found",
+                                                                                        "presence_acc", "n")]
         per_glimpse = {"loss", "found", "hit", "found_cell", "hit_cell", "correct_found", "presence_acc"}
         # ordered by metric, then fixation rule, then glimpse (W&B shows panels in log order)
         out = {f"{k}_t{t}_{p}": full[f"{k}_t{t}_{p}"]
                for k in names for p in policies for t in range(T) if k in per_glimpse or t == T - 1}
         out |= {k: v for k, v in full.items() if k.startswith(("found_cos", "scene_cos", "saccade_len"))}
         return full, out | {k: full[k] for k in band_keys}
+
+    @staticmethod
+    def _val_groups(batch: dict) -> tuple[str, tuple[str, ...], str] | None:
+        """(batch key, group names, key tag) of the per-group metrics, from what the batch carries: the release's
+        class-size bands (``band``), else the COCO-Search18 categories (``target``; spaces -> underscores, e.g.
+        ``found_t9_policy_catpotted_plant``); None without either."""
+        if "band" in batch:
+            from .release import BANDS
+            return "band", BANDS, "band"
+        if "target" in batch:
+            from .data import COCO_SEARCH18_CLASSES  # fixed: a class index is its position (prompt-cued too)
+            return "target", tuple(c.replace(" ", "_") for c in COCO_SEARCH18_CLASSES), "cat"
+        return None
 
     @staticmethod
     def _accumulate_bands(bsums: list[dict], band: Tensor, *, present: Tensor, pres: Tensor | None,
