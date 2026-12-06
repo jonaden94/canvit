@@ -8,18 +8,21 @@
 #   ft      the whole model trains: backbone at 1e-5 (decision 6: a lower backbone LR), AdaLN + one prompt token
 #           (1x1: a text prompt is one token; with every slot full no attention mask is built, so the masked-SDPA
 #           NaN of plan.md D1 cannot occur)
+#   ft2a    (D5 option (2a), Jonathan 2026-12-07) ft with the prompt modules in the backbone's optimizer group (LR 1e-5,
+#           --cfg.prompt.optim-group backbone); block 0's attention on the math kernel (automatic since 5f4a283). exp48-ft
+#           (s1, stopped at 4000) had them at the heads' 4e-4: no learning, then flash's block-0 backward exploded
 #   frozen  the backbone is frozen; the prompt enters through the FiLM heads and the policy only (no AdaLN, no
 #           tokens: the frozen backbone records no graph, so they would get no gradient); chunked BPTT 2 frees the
 #           head and policy graphs every 2 glimpses (SearchRunTask.bptt_for)
 # A100 timing (smoke 2026-12-05, 40 GB cards, batch 32): ft 0.81 s/step (peak 19 GB), frozen 0.54 s/step (10 GB); per
 # array task ~10-20 min start-up (model build, val loader, epoch build) + a ~3 min final val (9 min when cold). So:
 #   ft:     STEPS_PER_JOB=4000 TIME=01:50:00 (5 tasks + 1 spare)   frozen: STEPS_PER_JOB=8000 TIME=01:50:00 (3 + 1)
-# Submit: ARM=ft|frozen SEED=1 TRAIN_COMMIT=<sha> STEPS_PER_JOB=... TIME=... [QOS=2h] bash slurm/runs/exp48_search_v4/exp48.sh
+# Submit: ARM=ft|ft2a|frozen SEED=1 TRAIN_COMMIT=<sha> STEPS_PER_JOB=... TIME=... [QOS=2h] bash slurm/runs/exp48_search_v4/exp48.sh
 # Dry run (no submit): DRY=<out.json> ARM=... SEED=... bash ... -> the resolved config (dump_config.py)
 # PRINT_ARGS=1 ARM=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
 
-ARM="${ARM:?ARM=ft|frozen}"
+ARM="${ARM:?ARM=ft|ft2a|frozen}"
 SEED="${SEED:?SEED}"
 RUN_GROUP=jon_exp48_search_v4
 RUN_NAME=exp48-$ARM-s$SEED
@@ -51,6 +54,7 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
  --opts.n-steps $STEPS_PER_JOB --opts.resume True --opts.amp-dtype bfloat16"
 case $ARM in
   ft)     ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5" ;;
+  ft2a)   ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone" ;;
   frozen) ARM_ARGS="--spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
