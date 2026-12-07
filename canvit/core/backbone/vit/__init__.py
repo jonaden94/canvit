@@ -209,6 +209,29 @@ class ViTBlock(nn.Module):
         return x, r
 
 
+@torch.no_grad()
+def qk_gain(block: "ViTBlock") -> float:
+    """The largest attention logit a block can produce per pair of unit-norm LayerNorm outputs, max over heads:
+    ``||A^T B||_2 / sqrt(head_dim)`` with ``A = W_q[h] diag(g)``, ``B = W_k[h] diag(g)`` and ``g`` the norm1 gain
+    (1 for a modulated block). A real logit can be up to ``dim`` times larger (LayerNorm outputs have norm
+    ``sqrt(dim)``) plus the q bias. Weights only, fp64 on CPU, ~ms. DINOv3 ViT-B/16's block 0: ~64; exp38 grew it to
+    2.7e5 (step-442368) and its val collapsed past ~1e5 (canvit_claude/canvit/block0_logits/README.md)."""
+    attn = block.attn
+    W = attn.qkv.weight.detach().to("cpu", torch.float64)
+    D = W.shape[1]
+    g = torch.ones(D, dtype=torch.float64)
+    if block.norm1.weight is not None:
+        g = block.norm1.weight.detach().to("cpu", torch.float64)
+    hd = attn.head_dim
+    best = 0.0
+    for h in range(attn.num_heads):
+        A = W[h * hd:(h + 1) * hd] * g
+        B = W[D + h * hd:D + (h + 1) * hd] * g
+        lam = torch.linalg.eigvals((A @ A.T) @ (B @ B.T)).real.max().clamp_min(0)
+        best = max(best, float(lam.sqrt()) * hd ** -0.5)
+    return best
+
+
 # ---------------------------------------------------------------------------
 # Backbone
 # ---------------------------------------------------------------------------

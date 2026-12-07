@@ -279,6 +279,29 @@ def load_seed_optimizer_state(optimizer: Any, names: list[str], params: list[Any
     return n_loaded
 
 
+BLOCK0_QK_GAIN_WARN = 1e4
+"""``diag/block0_qk_gain`` above this logs a WARNING (no action). exp38 passed 1e4 ~65k steps and 1e5 ~25k steps
+before its val collapse; DINOv3's block 0 starts at ~64 (canvit_claude/canvit/block0_logits/README.md)."""
+
+
+def block0_qk_gain_report(model: Any, step: int) -> dict:
+    """``{"diag/block0_qk_gain": v}`` for the model's backbone (``core.backbone.vit.qk_gain`` of block 0, weights
+    only), logged at INFO, or WARNING above ``BLOCK0_QK_GAIN_WARN``; ``{}`` when the model has no backbone."""
+    from canvit.core.backbone.vit import ViTBackbone, qk_gain
+
+    backbones = [m for m in model.modules() if isinstance(m, ViTBackbone)]
+    if not backbones:
+        return {}
+    v = max(qk_gain(bb.blocks[0]) for bb in backbones)
+    if v > BLOCK0_QK_GAIN_WARN:
+        log.warning("step %d  backbone block-0 q.k gain %.4g > %.0e: its attention logits are blowing up (the "
+                    "precursor of the late val collapse; canvit_claude/canvit/block0_logits/README.md)",
+                    step, v, BLOCK0_QK_GAIN_WARN)
+    else:
+        log.info("step %d  backbone block-0 q.k gain %.4g", step, v)
+    return {"diag/block0_qk_gain": v}
+
+
 def _set_math_sdpa(model: Any, on: bool) -> None:
     """``MATH_SDPA_BLOCKS`` of every ``ViTBackbone`` in ``model``: math SDPA when gradients pass through (``on``,
     the backbone's own default) or the fused kernels (off). Logged either way."""
@@ -618,6 +641,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
             return {}
         val_seconds = time.perf_counter() - t_val
         log.info("step %d  eval (%.1fs): %s", step, val_seconds, metrics)
+        diag = block0_qk_gain_report(model, step)
         if tracker is not None:
             # Per-task namespace: distill declares "val", the prefix its series have carried
             # since the old loop and which `validate` logged itself until it started
@@ -628,6 +652,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
             # probe this is the dominant non-training cost (63 val batches every 500
             # steps), so losing the series made it invisible.
             payload["timing/val_seconds"] = val_seconds
+            payload.update(diag)
             tracker.log_metrics(payload, step=step)
         if human_eval is not None and step % settings.human_eval_every == 0:
             t_h = time.perf_counter()  # logged only: `metrics` (the best-checkpoint choice) stays the task's own
