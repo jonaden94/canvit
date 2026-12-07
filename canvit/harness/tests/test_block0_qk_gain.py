@@ -59,3 +59,26 @@ def test_report_warns_only_above_the_threshold(caplog):
     assert out["diag/block0_qk_gain"] > BLOCK0_QK_GAIN_WARN
     assert [r for r in caplog.records if r.levelno == logging.WARNING and "step 8" in r.getMessage()]
     assert block0_qk_gain_report(torch.nn.Linear(2, 2), step=9) == {}  # no backbone: nothing logged
+
+
+def test_report_with_a_start_warns_only_once_the_gain_has_doubled(caplog):
+    """A run that starts from an already grown block 0 (exp38 step-442368: 2.7e5) must not warn at every val."""
+    from canvit.core import create_backbone
+    holder = torch.nn.Module()
+    holder.bb = create_backbone("vits16")
+    with torch.no_grad():
+        holder.bb.blocks[0].attn.qkv.weight.mul_(1e3)
+    caplog.set_level(logging.INFO, logger="canvit.harness.run")
+    v = block0_qk_gain_report(holder, step=1)["diag/block0_qk_gain"]
+    assert v > BLOCK0_QK_GAIN_WARN
+    caplog.clear()
+    block0_qk_gain_report(holder, step=2, start=v)          # above 1e4, but not grown since the start
+    block0_qk_gain_report(holder, step=3, start=0.51 * v)   # grown 1.96x: still quiet
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    block0_qk_gain_report(holder, step=4, start=0.49 * v)   # grown 2.04x
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] and "step 4" in caplog.records[-1].getMessage()
+    caplog.clear()
+    with torch.no_grad():
+        holder.bb.blocks[0].attn.qkv.weight.div_(1e3)       # back below 1e4: quiet whatever the start
+    block0_qk_gain_report(holder, step=5, start=1e-3)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

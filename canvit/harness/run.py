@@ -280,23 +280,34 @@ def load_seed_optimizer_state(optimizer: Any, names: list[str], params: list[Any
 
 
 BLOCK0_QK_GAIN_WARN = 1e4
-"""``diag/block0_qk_gain`` above this logs a WARNING (no action). exp38 passed 1e4 ~65k steps and 1e5 ~25k steps
-before its val collapse; DINOv3's block 0 starts at ~64 (canvit_claude/canvit/block0_logits/README.md)."""
+"""``diag/block0_qk_gain`` above this AND above ``BLOCK0_QK_GAIN_GROWTH`` x its value at the run's start logs a
+WARNING (no action). exp38 passed 1e4 ~65k steps and 1e5 ~25k steps before its val collapse; DINOv3's block 0
+starts at ~64 (canvit_claude/canvit/block0_logits/README.md)."""
+BLOCK0_QK_GAIN_GROWTH = 2.0
+"""Relative part of the warning: a run that starts from an already grown block 0 (exp38 step-442368: 2.7e5) warns
+only once the gain has doubled since the start, not at every val."""
 
 
-def block0_qk_gain_report(model: Any, step: int) -> dict:
-    """``{"diag/block0_qk_gain": v}`` for the model's backbone (``core.backbone.vit.qk_gain`` of block 0, weights
-    only), logged at INFO, or WARNING above ``BLOCK0_QK_GAIN_WARN``; ``{}`` when the model has no backbone."""
+def block0_qk_gain(model: Any) -> float | None:
+    """``core.backbone.vit.qk_gain`` of block 0 (weights only), max over the model's backbones; None without one."""
     from canvit.core.backbone.vit import ViTBackbone, qk_gain
 
     backbones = [m for m in model.modules() if isinstance(m, ViTBackbone)]
-    if not backbones:
+    return max(qk_gain(bb.blocks[0]) for bb in backbones) if backbones else None
+
+
+def block0_qk_gain_report(model: Any, step: int, start: float | None = None) -> dict:
+    """``{"diag/block0_qk_gain": v}`` for the model's backbone, logged at INFO, or WARNING when ``v`` is above
+    ``BLOCK0_QK_GAIN_WARN`` and above ``BLOCK0_QK_GAIN_GROWTH`` x ``start`` (the gain at the run's start; None =
+    the absolute threshold alone); ``{}`` when the model has no backbone."""
+    v = block0_qk_gain(model)
+    if v is None:
         return {}
-    v = max(qk_gain(bb.blocks[0]) for bb in backbones)
-    if v > BLOCK0_QK_GAIN_WARN:
-        log.warning("step %d  backbone block-0 q.k gain %.4g > %.0e: its attention logits are blowing up (the "
+    if v > BLOCK0_QK_GAIN_WARN and (start is None or v > BLOCK0_QK_GAIN_GROWTH * start):
+        log.warning("step %d  backbone block-0 q.k gain %.4g > %.0e%s: its attention logits are blowing up (the "
                     "precursor of the late val collapse; canvit_claude/canvit/block0_logits/README.md)",
-                    step, v, BLOCK0_QK_GAIN_WARN)
+                    step, v, BLOCK0_QK_GAIN_WARN,
+                    "" if start is None else f" and > {BLOCK0_QK_GAIN_GROWTH:g}x the run's start ({start:.4g})")
     else:
         log.info("step %d  backbone block-0 q.k gain %.4g", step, v)
     return {"diag/block0_qk_gain": v}
@@ -619,6 +630,13 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
         from canvit.scanpath.online import HumanEval
         human_eval = HumanEval.load(settings.human_eval_data, task=task, device=device)
 
+    # The block-0 monitor's reference: the gain of the weights this run started from, kept across the run's own
+    # resumes in the checkpoint metadata (a resume_from continuation is a new run and starts its own; a checkpoint
+    # written before the key existed: the gain at this resume).
+    qk_start = None if forked else prior_meta.get("block0_qk_gain_start")
+    if qk_start is None:
+        qk_start = block0_qk_gain(model)
+
     def on_eval(step: int) -> dict:
         # tracker/run_dir go through so a task's validation can log its OWN rich series
         # (distill's per-timestep val curves + probe accuracy) and write its figures to
@@ -641,7 +659,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
             return {}
         val_seconds = time.perf_counter() - t_val
         log.info("step %d  eval (%.1fs): %s", step, val_seconds, metrics)
-        diag = block0_qk_gain_report(model, step)
+        diag = block0_qk_gain_report(model, step, start=qk_start)
         if tracker is not None:
             # Per-task namespace: distill declares "val", the prefix its series have carried
             # since the old loop and which `validate` logged itself until it started
@@ -693,6 +711,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
         "provenance_history": prov_history,
         # This job's full configuration (a programmatic run without one keeps the prior's).
         "run_config": settings.run_config or prior_meta.get("run_config"),
+        "block0_qk_gain_start": qk_start,
     }
     if settings.run_config is not None and run_dir is not None and rank == 0:
         import json

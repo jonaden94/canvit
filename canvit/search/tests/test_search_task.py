@@ -449,6 +449,30 @@ def test_resumed_search_run_keeps_the_runs_best_checkpoint(fake_cs18, tmp_path, 
     assert evals == [0, 1, 2, 3, 4], "each step validated once; the run's final weights included"
 
 
+def test_block0_qk_gain_start_is_the_runs_start_and_survives_a_resume(fake_cs18, tmp_path, monkeypatch):
+    """Through harness.run: the block-0 monitor's reference (``block0_qk_gain_start`` in the checkpoint metadata)
+    is the gain of the weights the run started from, and a resumed array task takes it from the checkpoint
+    instead of recomputing it from its own (later) weights."""
+    from canvit.harness.infra.checkpoint import load_checkpoint
+    from canvit.harness.run import block0_qk_gain
+    root, _ = fake_cs18
+    monkeypatch.setattr(SearchRunTask, "evaluate", lambda self, **kw: {"found_t2_policy": 0.0})
+
+    def chunk():
+        task = _TinyTask(_cfg(root), rl=_rl())
+        s = RunSettings(n_steps=2, eval_every=2, log_every=1, grad_clip=1.0, amp=False, seed=0,
+                        device="cpu", tracker="none", ckpt_dir=tmp_path, resume=True)
+        run(task=task, spec=task.default_spec(), settings=s)
+    start = block0_qk_gain(_TinyTask(_cfg(root), rl=_rl()).build_model("cpu")[0])
+    chunk()
+    ck = load_checkpoint(tmp_path / "latest.pt", "cpu")
+    assert ck["metadata"]["block0_qk_gain_start"] == pytest.approx(start, rel=1e-12)
+    ck["metadata"]["block0_qk_gain_start"] = 123.0         # a marker: the resumed task must carry it, not recompute
+    torch.save(ck, tmp_path / "latest.pt")
+    chunk()
+    assert load_checkpoint(tmp_path / "latest.pt", "cpu")["metadata"]["block0_qk_gain_start"] == 123.0
+
+
 def test_search_run_stops_at_max_steps_and_a_spare_array_task_does_nothing(fake_cs18, tmp_path, monkeypatch):
     """Search's defaults (checkpoint at every validation, keep 1) through harness.run, with
     a 4-step run in chunks of 3: chunk 2 trains only 1 step (to max_steps), chunk 3 starts
