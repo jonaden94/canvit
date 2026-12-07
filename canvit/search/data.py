@@ -290,7 +290,11 @@ def _with_test_prompts(cfg: SearchConfig, recs: list[SearchRecord]):
         return recs, None
     from dataclasses import replace
 
-    from .release import VisualPrompts, coco_test_prompts
+    from .release import PrototypePrompts, VisualPrompts, coco_prototype_boxes, coco_test_prompts, log_prototypes
+    if cfg.prompt.eval_visual_prototype:  # one prototype per category instead of one instance per trial
+        proto = PrototypePrompts(VisualPrompts(cfg.release_dir), coco_prototype_boxes(cfg.release_dir))
+        log_prototypes(proto)
+        return [replace(r, vp_idx=proto.index(r.text)) for r in recs], proto
     vps = coco_test_prompts(cfg.release_dir, [(r.path.name, r.text) for r in recs])
     return [replace(r, vp_idx=v) for r, v in zip(recs, vps)], VisualPrompts(cfg.release_dir)
 

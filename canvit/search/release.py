@@ -189,6 +189,61 @@ class VisualPrompts:
                 "vp_cov": torch.from_numpy(self.coverage[vp_idx].copy()), "vp_valid": torch.tensor(True)}
 
 
+class PrototypePrompts:
+    """Evaluation only (``--cfg.prompt.eval-visual-prototype``, the "training-free baseline (average picture cue)",
+    row 11, 2026-12-07): one visual prompt per key (a prompt or a COCO-Search18 category) = the mean of the
+    L2-normalised 1x1 cells of the key's boxes, L2-normalised again. ``sample`` as ``VisualPrompts.sample``, but its
+    index is the key's row in ``keys``; only the 1x1 cell is set (coverage 1), the 2x2 / 3x3 cells are empty."""
+
+    def __init__(self, vps: VisualPrompts, boxes: dict[str, np.ndarray]):
+        f = vps.features
+        _, self.n_cells, self.dim = f.shape
+        self.keys = sorted(boxes)
+        self.n_boxes = np.array([len(boxes[k]) for k in self.keys])
+        rows = []
+        for k in self.keys:
+            x = torch.from_numpy(np.asarray(f[np.sort(boxes[k]), 0], dtype=np.float32))
+            rows.append(torch.nn.functional.normalize(torch.nn.functional.normalize(x, dim=-1).mean(0), dim=0))
+        self.proto = torch.stack(rows)
+        self._row = {k: i for i, k in enumerate(self.keys)}
+
+    def index(self, key: str) -> int:
+        return self._row.get(key, -1)
+
+    def sample(self, i: int) -> dict:
+        feat, cov = torch.zeros(self.n_cells, self.dim), torch.zeros(self.n_cells)
+        if i >= 0:
+            feat[0], cov[0] = self.proto[i], 1.0
+        return {"vp_feat": feat, "vp_cov": cov, "vp_valid": torch.tensor(i >= 0)}
+
+
+def log_prototypes(p: PrototypePrompts) -> None:
+    n = p.n_boxes
+    log.info("visual prototypes: %d keys, boxes per prototype min %d / median %d / max %d", len(n), n.min(),
+             int(np.median(n)), n.max())
+
+
+def coco_prototype_boxes(release_dir: Path) -> dict[str, np.ndarray]:
+    """Per COCO-Search18 category, all its ``vp_test`` boxes (training pictures only, spec 7)."""
+    t = pd.read_parquet(Path(release_dir) / "vp_test.parquet", columns=["category", "vp_idx"])
+    return {c: g.to_numpy() for c, g in t.groupby("category")["vp_idx"]}
+
+
+def val_prototype_boxes(release_dir: Path) -> dict[str, np.ndarray]:
+    """Per val prompt, its ``vp_candidates`` boxes WITHOUT any box on a val picture (``image_group`` of any val
+    trial) or on a near-duplicate of one (``vp_neardup``): the candidates exclude val BOXES only (spec 7), and the
+    per-trial rule that drops the target's own group is per trial, a prototype is per prompt."""
+    release_dir = Path(release_dir)
+    v = pd.read_parquet(release_dir / "val.parquet", columns=["prompt", "image_idx", "image_group"])
+    c = pd.read_parquet(release_dir / "vp_candidates.parquet")
+    group = pd.read_parquet(release_dir / "vp_boxes.parquet", columns=["image_group"])["image_group"].to_numpy()
+    nd = pd.read_parquet(release_dir / "vp_neardup.parquet")
+    blocked = set(v["image_group"]) | set(nd.loc[nd["target_image_idx"].isin(set(v["image_idx"])),
+                                                 "prompt_image_group"])
+    c = c[c["prompt"].isin(set(v["prompt"])) & ~pd.Series(group[c["vp_idx"].to_numpy()], index=c.index).isin(blocked)]
+    return {p: g.to_numpy() for p, g in c.groupby("prompt")["vp_idx"]}
+
+
 def coco_test_prompts(release_dir: Path, pairs: list[tuple[str, str]]) -> list[int]:
     """A fixed visual prompt per COCO-Search18 trial (image name, category), for the zero-shot TEST only (training
     never reads ``vp_test``): among the release's ``vp_test`` boxes of the category, the one with the smallest
@@ -368,16 +423,20 @@ def class_band(n_examples: np.ndarray) -> np.ndarray:
     return np.searchsorted(np.asarray(_BAND_EDGES), n_examples, side="right")
 
 
-def val_trials(release_dir: Path, *, visual_prompts: bool = False) -> list[Trial]:
+def val_trials(release_dir: Path, *, visual_prompts: bool = False,
+               prototypes: PrototypePrompts | None = None) -> list[Trial]:
     """All of ``val.parquet``, present and absent trials interleaved (so the first val batch, the one the
     figure draws, holds both; metrics do not depend on the order). With ``visual_prompts``, each trial's fixed
-    ``vp_idx`` from ``val.parquet``."""
+    ``vp_idx`` from ``val.parquet``; with ``prototypes`` also, its prompt's row in ``prototypes`` instead (where
+    the trial has a ``vp_idx``)."""
     release_dir = Path(release_dir)
     v = pd.read_parquet(release_dir / "val.parquet")
     n_cls = pd.read_parquet(release_dir / "examples.parquet", columns=["class"])["class"].value_counts()
     band = class_band(v["class"].map(n_cls).fillna(0).to_numpy(np.int64))
     box = v[["box_x", "box_y", "box_w", "box_h"]].to_numpy(np.float64)
     vp = v["vp_idx"].to_numpy(np.int64) if visual_prompts else np.full(len(v), -1)
+    if visual_prompts and prototypes is not None:
+        vp = np.where(vp >= 0, [prototypes.index(p) for p in v["prompt"]], -1)
     out = [Trial(int(i), tuple(float(x) for x in b) if p else None, str(t), int(k), int(q))  # type: ignore[arg-type]
            for i, p, b, t, k, q in zip(v["image_idx"].to_numpy(), v["present"].to_numpy(bool), box,
                                        v["text"].to_numpy(dtype=object), band, vp)]
@@ -411,8 +470,13 @@ def make_release_val_loader(cfg: SearchConfig, pictures: ReleasePictures | None 
                             vp: VisualPrompts | None = None) -> DataLoader:
     pictures = pictures if pictures is not None else ReleasePictures(cfg.release_dir)
     vp = vp if vp is not None else _visual_prompts(cfg)
+    proto = None
+    if cfg.prompt.eval_visual_prototype:  # SearchConfig refuses it without a visual share, so vp is set
+        assert vp is not None
+        vp = proto = PrototypePrompts(vp, val_prototype_boxes(cfg.release_dir))
+        log_prototypes(proto)
     ds = ReleaseDataset(pictures, scene_size=cfg.scene_size, aug=None, visual_prompts=vp)
-    trials = val_trials(cfg.release_dir, visual_prompts=uses_visual_prompts(cfg))
+    trials = val_trials(cfg.release_dir, visual_prompts=uses_visual_prompts(cfg), prototypes=proto)
     return DataLoader(ds, sampler=trials, batch_size=cfg.eval_batch_size, **_loader_kw(cfg))  # type: ignore[arg-type]
 
 
@@ -420,6 +484,8 @@ def make_release_loaders(cfg: SearchConfig, *, world_size: int = 1, rank: int = 
                          start_step: int = 0) -> tuple[DataLoader, DataLoader]:
     """(train, val). Train is endless and starts at step ``start_step`` of this (seed, world_size,
     batch_size) stream."""
+    if cfg.prompt.eval_visual_prototype:
+        raise ValueError("--cfg.prompt.eval-visual-prototype is for evaluation (harness.evaluate) only")
     meta = release_meta(cfg.release_dir)
     log.info("search release %s (%s), seed %d, rank %d/%d, start step %d", meta["name"], cfg.release_dir,
              cfg.seed, rank, world_size, start_step)
@@ -437,6 +503,6 @@ def make_release_loaders(cfg: SearchConfig, *, world_size: int = 1, rank: int = 
     return train, make_release_val_loader(cfg, pictures, vp)
 
 
-__all__ = ["BANDS", "EpochStream", "ReleaseDataset", "ReleaseEpochs", "ReleasePictures", "Trial", "VisualPrompts",
-           "class_band", "coco_test_prompts", "make_release_loaders", "rank_share", "make_release_val_loader",
-           "release_meta", "val_trials"]
+__all__ = ["BANDS", "EpochStream", "PrototypePrompts", "ReleaseDataset", "ReleaseEpochs", "ReleasePictures", "Trial",
+           "VisualPrompts", "class_band", "coco_prototype_boxes", "coco_test_prompts", "make_release_loaders",
+           "rank_share", "make_release_val_loader", "release_meta", "val_prototype_boxes", "val_trials"]

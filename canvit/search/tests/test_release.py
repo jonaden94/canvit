@@ -392,3 +392,74 @@ def test_coco_visual_prompts_for_eval_only(fake_cs18, fake_vp_release):
     by_cat = {"bottle": {0, 2, 4}, "bowl": {1}}
     for rec in loader.dataset.records:
         assert rec.vp_idx in by_cat.get(rec.text, {-1})
+
+
+# --- training-free baseline (average picture cue): class prototypes (row 11, 2026-12-07) ----------------------
+
+def _proto(feat: np.ndarray, idx) -> np.ndarray:
+    """The reference: mean of the L2-normalised float32 1x1 cells, L2-normalised again."""
+    x = feat[list(idx), 0].astype(np.float32)
+    m = (x / np.linalg.norm(x, axis=1, keepdims=True)).mean(0)
+    return m / np.linalg.norm(m)
+
+
+def test_prototype_prompts_are_the_normalised_mean_1x1_cell(fake_vp_release):
+    import pickle
+
+    from canvit.search.release import PrototypePrompts, VisualPrompts
+    full = np.load(fake_vp_release / "vp_features.npy")
+    p = pickle.loads(pickle.dumps(PrototypePrompts(VisualPrompts(fake_vp_release),
+                                                   {"bowl": np.array([1]), "bottle": np.array([4, 0, 2])})))
+    assert p.keys == ["bottle", "bowl"] and p.n_boxes.tolist() == [3, 1] and p.index("tv") == -1
+    for key, idx in (("bottle", (0, 2, 4)), ("bowl", (1,))):
+        s = p.sample(p.index(key))
+        assert s["vp_valid"] and s["vp_feat"].shape == (14, 768) and s["vp_cov"].tolist() == [1.0] + [0.0] * 13
+        np.testing.assert_allclose(s["vp_feat"][0].numpy(), _proto(full, idx), rtol=0, atol=1e-6)
+        assert not s["vp_feat"][1:].any()
+    z = p.sample(-1)
+    assert not z["vp_valid"] and not z["vp_feat"].any() and not z["vp_cov"].any()
+
+
+def test_coco_prototypes_one_per_category(fake_cs18, fake_vp_release):
+    from canvit.search.config import PromptConfig, SearchConfig
+    from canvit.search.data import make_search_val_loader
+
+    root, _ = fake_cs18
+    full = np.load(fake_vp_release / "vp_features.npy")
+    with pytest.raises(ValueError, match="visual-share"):
+        SearchConfig(prompt=PromptConfig(cue="prompt", visual_share=0.0, eval_visual_prototype=True))
+    cfg = SearchConfig(data_root=root, release_dir=fake_vp_release, num_workers=0, eval_batch_size=64,
+                       prompt=PromptConfig(cue="prompt", eval_visual_prototype=True))
+    loader, _ = make_search_val_loader(cfg)
+    want = {"bottle": _proto(full, (0, 2, 4)), "bowl": _proto(full, (1,))}
+    b = next(iter(loader))
+    recs = loader.dataset.records
+    assert len(recs) == len(b["text"]) and {r.text for r in recs} & set(want)
+    for i, r in enumerate(recs):
+        assert bool(b["vp_valid"][i]) == (r.text in want)
+        if r.text in want:
+            np.testing.assert_allclose(b["vp_feat"][i, 0].numpy(), want[r.text], rtol=0, atol=1e-6)
+
+
+def test_val_prototype_boxes_skip_val_pictures_and_their_near_duplicates(tmp_path):
+    """Candidates on a val picture's group (5: trial 0's own picture; 6: another val picture) or on a near-duplicate
+    of a val picture (7) are left out; a near-duplicate of a NON-val picture (8) and unrelated prompts are not."""
+    from canvit.search.release import val_prototype_boxes
+    pd.DataFrame({"prompt": ["P1", "P1", "P2"], "image_idx": [10, 11, 12], "image_group": [5, 6, 9]}
+                 ).to_parquet(tmp_path / "val.parquet")
+    pd.DataFrame({"prompt": ["P1"] * 6 + ["P2", "P3"], "vp_idx": [0, 1, 2, 3, 4, 5, 6, 7]}
+                 ).to_parquet(tmp_path / "vp_candidates.parquet")
+    pd.DataFrame({"image_group": [5, 6, 7, 8, 100, 101, 102, 103]}).to_parquet(tmp_path / "vp_boxes.parquet")
+    pd.DataFrame({"target_image_idx": [11, 99], "prompt_image_group": [7, 8]}
+                 ).to_parquet(tmp_path / "vp_neardup.parquet")
+    got = val_prototype_boxes(tmp_path)
+    assert {k: v.tolist() for k, v in got.items()} == {"P1": [3, 4, 5], "P2": [6]}
+
+
+def test_prototypes_refused_in_training(fake_vp_release):
+    from canvit.search.config import PromptConfig, SearchConfig
+    from canvit.search.release import make_release_loaders
+    cfg = SearchConfig(dataset="release", release_dir=fake_vp_release,
+                       prompt=PromptConfig(cue="prompt", eval_visual_prototype=True))
+    with pytest.raises(ValueError, match="evaluation"):
+        make_release_loaders(cfg)
