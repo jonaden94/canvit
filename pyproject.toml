@@ -40,8 +40,9 @@ dependencies = [
 demo = ["scikit-learn>=1.7.0"]
 # Human scanpath evaluation (`python -m canvit.harness.evaluate scanpath`, docs/scanpath.md): pysaliency (MIT) is the
 # metric and dataset authority. Pinned: the evaluation uses its baseline and dataset internals.
-# pandas: pysaliency imports it at import time but does not declare it.
-scanpath = ["pysaliency==0.2.23", "pandas"]
+# pandas: pysaliency imports it at import time but does not declare it; h5py: pysaliency writes its dataset
+# cache (FixationTrains / Stimuli .hdf5) with it, also undeclared.
+scanpath = ["pysaliency==0.2.23", "pandas", "h5py"]
 
 [build-system]
 requires = ["hatchling"]
