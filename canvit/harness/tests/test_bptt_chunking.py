@@ -25,6 +25,7 @@ from canvit.harness.config import FoveatedScaleConfig
 from canvit.harness.rollout import GlimpseOut, run_rollout
 from canvit.harness.rollout.selector import RandomSelector
 from canvit.harness.rollout.viewpoint import ViewpointType
+from canvit.harness.run import _set_math_sdpa
 from canvit.harness.spec import BpttSpec, fixed_horizon_bptt
 
 _B, _G, _D = 2, 4, 32
@@ -106,6 +107,10 @@ def test_bptt_moves_the_backbone_only_never_the_head():
     """Why "frozen => none" is safe: the head reads the state at t and never feeds back
     into it, so no head parameter influences a later timestep. Measured 2026-07-28."""
     model, head, images = _model(), nn.Linear(384, 384), torch.randn(_B, 3, 224, 224)
+    # Same kernel in both modes: by default block 0 runs on math only when gradients pass through it, i.e. in
+    # "full" but not in "none" (backbone under no_grad), and the two kernels differ in the last bits on CPU. This
+    # test is about the graph, so it fixes the kernel (the default's routing: test_block0_math_sdpa.py).
+    _set_math_sdpa(model, False)
     g_none = _grads(BpttSpec(mode="none", horizon=3), model, head, images)
     g_full = _grads(BpttSpec(mode="full", horizon=3), model, head, images)
     torch.testing.assert_close(g_none, g_full, rtol=0, atol=0)
