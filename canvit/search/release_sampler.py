@@ -6,6 +6,7 @@ ae6c4767aa09f0dca88e70b9f1db01b03ec8053b974b6df9b3bb7444e7285881), which is basi
 since 2026-12-04 ``basic-v4/sampler.py`` (sha256 f8e76d15286596cbe90900ec614e45a48ae62ef08c0f4ab6cdbf3ff2d10e5c42,
 release commit c895521), which adds ``isa.parquet`` to the blocking of implicit negatives (a no-op for releases
 without that file, i.e. basic-v1 to basic-v3) and ``min_rel_side`` (default 0 = off).
+``basic-v5/sampler.py`` (2026-12-07) is the same file as basic-v4's (same sha256).
 The releases' spec (README section 4) says: port it as it is. Changes, all marked ``# canvit:``:
 - each epoch row also carries ``image_idx`` (the row of ``images.parquet``, as the releases'
   ``reference/epoch_*.parquet`` do): present rows from ``examples.image_idx``, absent rows from

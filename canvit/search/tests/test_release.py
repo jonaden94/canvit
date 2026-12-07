@@ -271,6 +271,22 @@ def test_val_trials_are_val_parquet_as_is(release):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("share", [None, 0.0], ids=["class-or-no-share", "text-only-share0"])
+def test_text_trials_and_val_equal_on_basic_v4_and_v5(share):
+    """basic-v5 = basic-v4 without visual prompts from val pictures (default since 2026-12-07): a run without visual
+    prompts (no share, or prompt cue at visual share 0 as exp48 frozen / ft2a) gets the same training trials (epoch 0,
+    every field) and the same val trials. ~18 GB of RAM, ~2 min."""
+    v4, v5 = RELEASE.parent / "basic-v4", RELEASE.parent / "basic-v5"
+    if not ((v4 / "meta.json").exists() and (v5 / "meta.json").exists()):
+        pytest.skip("basic-v4 / basic-v5 not on disk")
+    from canvit.search.release import ReleaseEpochs, val_trials
+    a, b = (ReleaseEpochs(r, seed=1, visual_share=share) for r in (v4, v5))
+    assert a.size(0) == b.size(0)
+    assert a.trials(0, rank=0, world_size=1) == b.trials(0, rank=0, world_size=1)
+    assert val_trials(v4) == val_trials(v5)
+
+
+@pytest.mark.slow
 @needs_release
 def test_pictures_equal_the_reference():
     """Check 2: every reference picture, read without draft and fixed, has the size (width, height) and a 16x16
