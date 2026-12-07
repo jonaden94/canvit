@@ -9,7 +9,7 @@
 #       ARM=<retina>   that retina alone (e.g. cmf0.75_res65_cps6), for training and val
 # ENT=4.0|4.9 (PG entropy target; both sets, Jonathan 2026-12-07), SEED=1|2. Run name exp50-<arm>-e<ENT>-s<SEED>.
 # Record: canvit_claude/canvit/active_pretraining/exp50_retinas_joint_vs_single.md (smokes, cost, waves).
-# Human-likeness eval during training (c2, not merged yet): HUMANLIKE_ARGS="--opts.human-eval-every 500
+# Human-likeness eval during training (c2, not merged yet): HUMANLIKE_ARGS="--opts.human-eval-every 1000
 #   --opts.human-eval-data <cache.pt>" (empty = off).
 # Submit: ARM=joint ENT=4.0 SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp50_retinas_joint_vs_single/exp50.sh
 # PRINT_ARGS=1 ARM=... ENT=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these)
