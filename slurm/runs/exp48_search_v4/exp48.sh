@@ -11,6 +11,10 @@
 #   ft2a    (D5 option (2a), Jonathan 2026-12-07) ft with the prompt modules in the backbone's optimizer group (LR 1e-5,
 #           --cfg.prompt.optim-group backbone); block 0's attention on the math kernel (automatic since 5f4a283). exp48-ft
 #           (s1, stopped at 4000) had them at the heads' 4e-4: no learning, then flash's block-0 backward exploded
+#   vmix / vonly  (row 7 visual prompts, Jonathan's go 2026-12-07) = ft2a + visual share 0.5 / 1.0 (overrides the
+#           share 0 above; tyro takes the last flag), prompt tokens 2x2 (text = one token + 3 masked slots; empty
+#           visual cells masked). vmix validates text and visual (two passes), vonly visual only. Smokes 17838674-6:
+#           0.79 s/step, 18.6 GB (canvit_claude/canvit/search/release_v4/plan.md section 9)
 #   frozen  the backbone is frozen; the prompt enters through the FiLM heads and the policy only (no AdaLN, no
 #           tokens: the frozen backbone records no graph, so they would get no gradient); chunked BPTT 2 frees the
 #           head and policy graphs every 2 glimpses (SearchRunTask.bptt_for)
@@ -22,7 +26,7 @@
 # PRINT_ARGS=1 ARM=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
 
-ARM="${ARM:?ARM=ft|ft2a|frozen}"
+ARM="${ARM:?ARM=ft|ft2a|vmix|vonly|frozen}"
 SEED="${SEED:?SEED}"
 RUN_GROUP=jon_exp48_search_v4
 RUN_NAME=exp48-$ARM-s$SEED
@@ -55,6 +59,8 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
 case $ARM in
   ft)     ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5" ;;
   ft2a)   ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone" ;;
+  vmix)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  vonly)  ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 1.0" ;;
   frozen) ARM_ARGS="--spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
