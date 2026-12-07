@@ -134,6 +134,11 @@ _EXPECTED_AVX512 = {
 # classes (``canvit_claude/canvit/block0_logits/digests_on_off.py``), so the kernel is the only change. Before:
 # AVX2 ade20k_finetune 28fb8bff5010a010, in1k_finetune 6f4accd7c2ad3dba, distill_foveated 6b5b0834f18355f7;
 # AVX512 d4b88346845af83f, 0d180a9eeb27bdb0, b07ed9c9221f54d4.
+_EXPECTED.update({  # AVX2: AMD EPYC 7513, A100 node ggpu134, job 17833928
+    "ade20k_finetune": "bffeb80610b22e90",
+    "in1k_finetune": "b660b68f38725c3f",
+    "distill_foveated": "d2fe113d6b0f339a",
+})
 _EXPECTED_AVX512.update({
     "ade20k_finetune": "f46087f491ddf379",
     "in1k_finetune": "02358b691c3a323e",
