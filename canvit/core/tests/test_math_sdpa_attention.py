@@ -1,6 +1,8 @@
-"""``SelfAttention.math_sdpa`` routes every SDPA call of the layer to the math kernel, and only those.
+"""``SelfAttention.math_sdpa`` routes every SDPA call of the layer that carries gradients to the math kernel, and only
+those; calls without gradients keep the default kernels.
 
-Why the search task needs it (``search.task.MATH_SDPA_BLOCKS``): exp38's backbone block 0 has logits ~1e9; there
+Why (``canvit.core.backbone.vit.MATH_SDPA_BLOCKS``, block 0 by default since 2026-12-07; the full-step routing test
+is ``harness/tests/test_block0_math_sdpa.py``): exp38's backbone block 0 has logits ~1e9; there
 the fused backwards are wrong (flash by ~1e7 in exp48-ft once block 0's AdaLN had grown, memory-efficient NaN /
 ~1e21; canvit_claude/canvit/search/release_v4/plan.md, sections 0 and 4). Evidence that block 0 on math fixes it is
 on the real weights (exp48-ft step-4000 on an A100, ``release_v4/text_only/fix1_check-17816150.log``), not here: on
@@ -50,11 +52,22 @@ def test_math_sdpa_routes_every_call_of_the_layer(monkeypatch) -> None:
     calls()
     assert seen == [(False, False, True)] * 5
     seen.clear()
+    with torch.no_grad():  # no gradients (eval): the default kernels
+        calls()
+    assert seen == [default] * 5
+    seen.clear()
+    block.requires_grad_(False)  # frozen layer, nothing requires grad
+    calls()
+    assert seen == [default] * 5
+    seen.clear()
+    block(x.clone().requires_grad_(True), None)  # frozen layer, but gradients pass through (e.g. AdaLN upstream)
+    assert seen == [(False, False, True)]
+    seen.clear()
     ViTBlock(64, 4, 2.0, 1e-5)(x, None)  # another layer keeps the default kernels
     assert seen == [default]
 
 
-def test_math_sdpa_is_off_by_default_and_not_saved() -> None:
+def test_math_sdpa_is_off_by_default_on_a_bare_layer_and_not_saved() -> None:
     attn = SelfAttention(64, 4)
     assert attn.math_sdpa is False
     attn.math_sdpa = True

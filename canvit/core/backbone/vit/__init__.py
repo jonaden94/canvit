@@ -15,6 +15,15 @@ from canvit.core.rope import RoPE, rope_apply_with_prefix
 log = logging.getLogger(__name__)
 
 
+# Backbone blocks whose attention runs on the math SDPA kernel whenever gradients pass through it (``SelfAttention
+# .math_sdpa``, on by default since 2026-12-07, Jonathan). In bf16 the flash backward of a block with large q.k logits
+# is badly wrong, and its error pushes block 0's W_q / W_k outward under AdamW: the cause of the block-0 logit
+# blow-up (DINOv3's block 0 starts at logits ~1e5; exp38 reached ~1e9) and of the late val collapse of long distill
+# runs. With block 0 on math the growth stops (+2 % vs +30 % over 12k steps, val equal, no speed cost):
+# canvit_claude/canvit/block0_logits/README.md. The memory-efficient backward is worse (NaN / ~1e21) there.
+MATH_SDPA_BLOCKS = (0,)
+
+
 class NormFeatures(NamedTuple):
     patches: Tensor  # [B, H*W, D]
     cls: Tensor  # [B, D]
@@ -76,13 +85,15 @@ class SelfAttention(nn.Module):
     _bias_mask: Tensor
 
     math_sdpa: bool = False
-    """Run this layer's attention on the math SDPA kernel (all its calls, forward and backward). Set by the search
-    task on backbone block 0 when gradients pass through the backbone (``search.task.MATH_SDPA_BLOCKS``): exp38's
-    block-0 logits reach ~1e9, and the flash and memory-efficient backwards are then wrong by orders of magnitude
-    (canvit_claude/canvit/search/release_v4/plan.md, sections 0 and 4). Not a parameter, not saved."""
+    """Run this layer's attention on the math SDPA kernel whenever gradients pass through it (q, k or v requires
+    grad: training steps that train the backbone, or anything upstream of it, or modulate it), forward and
+    backward; calls without gradients (eval, ``no_grad``, a frozen backbone with nothing trainable before it) keep
+    the default kernels, so validation numbers are unchanged. ``ViTBackbone`` sets it on ``MATH_SDPA_BLOCKS``
+    (block 0); the harness switch ``--opts.no-block0-math-sdpa`` turns it off. Not a parameter, not saved."""
 
     def _sdpa(self, q: Tensor, k: Tensor, v: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-        with sdpa_kernel([SDPBackend.MATH]) if self.math_sdpa else contextlib.nullcontext():
+        math = self.math_sdpa and (q.requires_grad or k.requires_grad or v.requires_grad)
+        with sdpa_kernel([SDPBackend.MATH]) if math else contextlib.nullcontext():
             return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
 
     def _qkv(self, x: Tensor, rope: RoPE | None) -> tuple[Tensor, Tensor, Tensor]:
@@ -248,6 +259,9 @@ class ViTBackbone(nn.Module):
             ViTBlock(embed_dim, num_heads, ffn_ratio, layerscale_init, modulated=modulated)
             for _ in range(n_blocks)
         ])
+        for i in MATH_SDPA_BLOCKS:
+            if i < n_blocks:
+                self.blocks[i].attn.math_sdpa = True
         self._init_weights()
 
     def _init_weights(self) -> None:

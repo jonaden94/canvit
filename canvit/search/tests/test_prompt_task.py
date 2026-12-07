@@ -527,15 +527,16 @@ def test_coco_test_part_text_and_category_options(fake_cs18):  # noqa: F811
     assert "text/found_cell_t2_random_catbottle" in out
 
 
-@pytest.mark.parametrize("prompt, frozen, want", [
-    ({}, False, True),                                 # exp48-ft: backbone fine-tuned
-    ({"adaln": False, "tokens": "none"}, True, False),  # exp48-frozen: no gradient reaches the backbone
-    ({"adaln": True}, True, True),                      # frozen backbone, but the AdaLN gets gradients through it
+@pytest.mark.parametrize("prompt, frozen", [
+    ({}, False),                                 # exp48-ft: backbone fine-tuned
+    ({"adaln": False, "tokens": "none"}, True),  # exp48-frozen: no gradient reaches the backbone
+    ({"adaln": True}, True),                     # frozen backbone, but the AdaLN gets gradients through it
 ])
-def test_block0_attention_on_math_when_gradients_pass_through_the_backbone(prompt, frozen, want):
-    """``MATH_SDPA_BLOCKS`` (block 0) switch to the math SDPA kernel exactly when gradients pass through the
-    backbone; every other block keeps the default kernels (exp48-ft's exploding block-0 backward, plan.md 0)."""
-    from canvit.search.task import MATH_SDPA_BLOCKS
+def test_search_leaves_the_backbone_block0_default(prompt, frozen):
+    """Block 0's math kernel is the backbone's own default since 2026-12-07 (``MATH_SDPA_BLOCKS``), active exactly
+    when gradients pass through it (``SelfAttention._sdpa``; routing tested in core and harness). The search task
+    set it itself before (D5); it must no longer touch it, in any of the three cases that set it differently."""
+    from canvit.core.backbone.vit import MATH_SDPA_BLOCKS
     task = _TinyPromptTask(_cfg(**prompt), rl=_rl())
     model, head = task.build_model(torch.device("cpu"))
     joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
@@ -544,7 +545,7 @@ def test_block0_attention_on_math_when_gradients_pass_through_the_backbone(promp
     task.trainable_param_groups(model=model, head=head, joint=joint, spec=spec)
     flags = [b.attn.math_sdpa for b in model.canvit.backbone.blocks]
     assert MATH_SDPA_BLOCKS == (0,)
-    assert flags == [want] + [False] * (len(flags) - 1)
+    assert flags == [True] + [False] * (len(flags) - 1)
 
 
 def test_prompt_modules_in_the_backbone_group():

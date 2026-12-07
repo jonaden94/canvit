@@ -130,6 +130,11 @@ class RunSettings:
     """Multiply the taken-over exp_avg_sq by this: the squared-gradient average grows when the
     batch shrinks (measured ~3x from exp38's 4x64 to 1x64, 2026-11-24)."""
     compile: bool = False        # torch.compile the model after build (perf)
+    block0_math_sdpa: bool = True
+    """Keep the backbone's ``MATH_SDPA_BLOCKS`` (block 0) on the math SDPA kernel whenever gradients pass through
+    them (``SelfAttention.math_sdpa``, set by ``ViTBackbone``). False switches it off on every backbone of the
+    model: the fused kernels everywhere, the behaviour before 2026-12-07 (A/B only; the flash backward drives the
+    block-0 logit blow-up, canvit_claude/canvit/block0_logits/README.md)."""
     run_dir: Path | None = None
     """Root for this run's artifacts (`{run_dir}/checkpoints`, `{run_dir}/visualization`),
     the `logs_dir/run_group/run_name` convention. When set and ``ckpt_dir`` is not,
@@ -274,6 +279,21 @@ def load_seed_optimizer_state(optimizer: Any, names: list[str], params: list[Any
     return n_loaded
 
 
+def _set_math_sdpa(model: Any, on: bool) -> None:
+    """``MATH_SDPA_BLOCKS`` of every ``ViTBackbone`` in ``model``: math SDPA when gradients pass through (``on``,
+    the backbone's own default) or the fused kernels (off). Logged either way."""
+    from canvit.core.backbone.vit import MATH_SDPA_BLOCKS, ViTBackbone
+
+    backbones = [m for m in model.modules() if isinstance(m, ViTBackbone)]
+    for bb in backbones:
+        for i in MATH_SDPA_BLOCKS:
+            if i < len(bb.blocks):
+                bb.blocks[i].attn.math_sdpa = on
+    log.info("backbone blocks %s of %d backbone(s): attention on %s", list(MATH_SDPA_BLOCKS), len(backbones),
+             "the math SDPA kernel whenever gradients pass through them" if on
+             else "the default fused SDPA kernels (--opts.no-block0-math-sdpa)")
+
+
 def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
     """Train ``task`` under ``spec`` for ``settings.n_steps`` and return the last
     step's metrics. Task-neutral; every task-specific decision is delegated to ``task``.
@@ -341,6 +361,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
         device, prior_model_config=(prior_ckpt or {}).get("model_config") or None)
     canvas_grid = task.canvas_grid(model)
     is_foveated = task.is_foveated(model)
+    _set_math_sdpa(model, settings.block0_math_sdpa)
 
     if settings.compile:
         # Refuse rather than pretend: this compiles the WRAPPER's forward, which only

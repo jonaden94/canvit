@@ -127,6 +127,18 @@ _EXPECTED_AVX512 = {
     "policy_pg_foveated": "0798ffdc18ce68b5",
     "policy_vpg_foveated": "4e2b8b4150ce11cb",
 }
+# 2026-12-07: backbone block 0 runs on the math SDPA kernel whenever gradients pass through it (the new default,
+# ``canvit.core.backbone.vit.MATH_SDPA_BLOCKS``; canvit_claude/canvit/block0_logits/README.md). That moves exactly
+# the three digests that train the backbone (CPU math and the fused CPU kernel differ in the last bits); every other
+# digest is unchanged. With the default switched off, all three reproduce the values recorded above on both CPU
+# classes (``canvit_claude/canvit/block0_logits/digests_on_off.py``), so the kernel is the only change. Before:
+# AVX2 ade20k_finetune 28fb8bff5010a010, in1k_finetune 6f4accd7c2ad3dba, distill_foveated 6b5b0834f18355f7;
+# AVX512 d4b88346845af83f, 0d180a9eeb27bdb0, b07ed9c9221f54d4.
+_EXPECTED_AVX512.update({
+    "ade20k_finetune": "f46087f491ddf379",
+    "in1k_finetune": "02358b691c3a323e",
+    "distill_foveated": "5a9807b37d6a9814",
+})
 _EXPECTED_BY_CPU = {"AVX2": _EXPECTED, "AVX512": _EXPECTED_AVX512}
 
 

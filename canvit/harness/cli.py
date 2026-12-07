@@ -100,6 +100,10 @@ class HarnessOpts:
     """Human alignment every N steps (a multiple of the eval cadence; 0 = off): RunSettings.human_eval_every."""
     human_eval_data: Path | None = None
     """The human-subset cache for ``human_eval_every`` (``python -m canvit.scanpath.online --out <file>``)."""
+    block0_math_sdpa: bool = True
+    """Backbone block 0's attention on the math SDPA kernel whenever gradients pass through it (the default since
+    2026-12-07; no-grad eval stays on flash). ``--opts.no-block0-math-sdpa`` restores the fused kernels (A/B only):
+    RunSettings.block0_math_sdpa."""
 
 
 def _resolve_run_dir(logs_dir: Path, run_group: str, run_name: str | None,
@@ -135,6 +139,7 @@ def _common(opts: HarnessOpts) -> dict[str, Any]:
         "use_failed_marker": opts.use_failed_marker, "amp_dtype": opts.amp_dtype,
         "log_grad_norms": opts.log_grad_norms, "log_timing": opts.log_timing,
         "human_eval_every": opts.human_eval_every, "human_eval_data": opts.human_eval_data,
+        "block0_math_sdpa": opts.block0_math_sdpa,
     }
     if opts.ema_alpha is not None:   # else: the task's own default (see each build())
         out["ema_alpha"] = opts.ema_alpha
