@@ -526,12 +526,34 @@ def command_from_run_config(run_config: dict[str, Any]) -> tuple[Any, list[str]]
 
     Returns it with the fields that now resolve differently than recorded (a default changed
     since the run): the argv replays exactly what was typed, so only defaults can drift."""
-    argv = list(run_config["argv"])
+    argv = _legacy_argv(list(run_config["argv"]))
     cmd = tyro.cli(Command, args=argv)
     then = _flatten_dict(run_config.get("resolved") or {})
     now = _flatten_dict(run_config_of(cmd, argv)["resolved"])
     drift = sorted(k for k in then.keys() | now.keys() if then.get(k) != now.get(k))
     return cmd, drift
+
+
+# Flags whose type changed after runs recorded them, and what they meant then. Search's ``aug.color_jitter`` became
+# ``bool | None`` in d70eeb6 (2026-11-27; None = the dataset's default), so tyro no longer takes it as a bare flag:
+# every search checkpoint saved before then failed to load in ``harness.evaluate`` ("invalid choice").
+_LEGACY_FLAGS: dict[str, list[str]] = {
+    "--cfg.aug.color-jitter": ["--cfg.aug.color-jitter", "True"],
+    "--cfg.aug.no-color-jitter": ["--cfg.aug.color-jitter", "False"],
+}
+
+
+def _legacy_argv(argv: list[str]) -> list[str]:
+    """``argv`` with each legacy bare flag (``_LEGACY_FLAGS``) written as the explicit value it meant. A flag that
+    already carries a value (``--cfg.aug.color-jitter False``, as today's runs record it) is left alone."""
+    out: list[str] = []
+    for i, a in enumerate(argv):
+        nxt = argv[i + 1] if i + 1 < len(argv) else None
+        if a in _LEGACY_FLAGS and (nxt is None or nxt.startswith("--")):
+            out += _LEGACY_FLAGS[a]
+        else:
+            out.append(a)
+    return out
 
 
 def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:

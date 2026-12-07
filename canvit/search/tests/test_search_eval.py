@@ -120,3 +120,19 @@ def test_search_builds_the_checkpoints_architecture_without_a_backbone_file(trai
     bad = dict(payload["model_config"], classes=list(reversed(payload["model_config"]["classes"])))
     with pytest.raises(ValueError, match="cue indices"):
         SearchRunTask(_cfg(root), rl=_rl()).build_model(torch.device("cpu"), prior_model_config=bad)
+
+
+@pytest.mark.parametrize("recorded, meant", [(["--cfg.aug.color-jitter"], True), (["--cfg.aug.no-color-jitter"], False),
+                                             (["--cfg.aug.color-jitter", "False"], False), ([], None)])
+def test_a_run_config_with_the_old_bare_color_jitter_flag_still_loads(recorded, meant):
+    """Search runs before d70eeb6 (2026-11-27) recorded ``aug.color_jitter`` as a bare flag; since it became
+    ``bool | None`` tyro refused those run configs, so ``harness.evaluate`` could not load any older search
+    checkpoint. The flag is read as the value it meant; a recorded value and the default are left alone."""
+    argv = ["search", *recorded, "--cfg.aug.rotate"]  # a flag after it, as the recorded argv had
+    cmd, drift = command_from_run_config({"argv": argv, "resolved": {}})
+    assert cmd.cfg.aug.color_jitter is meant and cmd.cfg.aug.rotate
+    with pytest.raises(SystemExit):  # the bare flag itself is still refused on a typed command line
+        import tyro
+
+        from canvit.harness.cli import Command
+        tyro.cli(Command, args=["search", "--cfg.aug.color-jitter", "--cfg.aug.rotate"])
