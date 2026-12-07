@@ -2,6 +2,7 @@
 release-format batches (both prompt types), the text encoder replaced by fixed random vectors (it has its own
 parity test). LR groups, the distill switch, the val keys, COCO-Search18 as the zero-shot test."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -11,7 +12,7 @@ from canvit.harness.run import RunSettings, run
 from canvit.search.config import PromptConfig, SearchAugConfig, SearchConfig
 from canvit.search.data import collate_search
 from canvit.search.model import CanViTForVisualSearch
-from canvit.search.task import SearchRunTask
+from canvit.search.task import SearchRunTask, resolve_cue
 
 from .test_release import fake_release, fake_vp_release  # noqa: F401  (fixtures)
 from .test_search_task import _FOVEATED, _MULTI, _rl
@@ -571,3 +572,114 @@ def test_prompt_modules_in_the_backbone_group():
     assert all(lr_of[i] == pytest.approx(1e-5) for i in prompt_ids)
     with pytest.raises(ValueError, match="needs a trained backbone"):
         task.trainable_param_groups(model=model, head=head, joint=joint, spec=_frozen(spec))
+
+
+# --- the training-free active baseline (row 11, Jonathan 2026-12-07: version (a) only) ---------------------------
+def _pretraining_source():
+    """A REAL tiny pretraining model (the producer ``from_pretrained_backbone`` reads) with a grid-G scene head."""
+    from dataclasses import fields
+
+    from canvit.core.backbone import create_backbone
+    from canvit.core.model.base.config import rebuild_canvit_config
+    from canvit.core.model.pretraining.impl import CanViTForPretraining, CanViTForPretrainingConfig
+
+    base = rebuild_canvit_config(_FOVEATED)
+    cfg = CanViTForPretrainingConfig(**{f.name: getattr(base, f.name) for f in fields(base)}, teacher_dim=TEACHER_DIM)
+    torch.manual_seed(1)
+    pre = CanViTForPretraining(backbone=create_backbone("vits16"), cfg=cfg, backbone_name="vits16",
+                               canvas_patch_grid_sizes=[G])
+    pre.scene_standardizers[str(G)].set_stats(torch.randn(64, G * G, TEACHER_DIM))
+    pre.glimpse_grid_size = None  # load_pretraining sets it from the checkpoint; the tiny tests use none
+    return pre
+
+
+class _CheckpointLikeTask(_TinyPromptTask):
+    """A prompt-cued model built from the pretraining source WITHOUT a scene head (as exp48-frozen's checkpoint);
+    ``_scene_source`` hands the same source to the cosine baseline."""
+
+    def _build_prompt_model(self, device, prior_model_config):
+        from canvit.search import model as model_mod
+        p = self.cfg.prompt
+        kw = {"adaln": p.adaln, "tokens": p.tokens, "condition_heads": p.condition_heads, "scene_grid": None}
+        orig = model_mod.load_pretraining
+        model_mod.load_pretraining = lambda repo: self.source
+        try:
+            model = CanViTForVisualSearch.from_pretrained_backbone("src", n_classes=None, prompt_kw=kw,
+                                                                   **self._head_kw())
+        finally:
+            model_mod.load_pretraining = orig
+        return model.to(device)
+
+    def _scene_source(self):
+        return self.source
+
+
+def test_cosine_baseline_attaches_the_source_scene_head_and_greedy_cos_follows_the_cosine_map():
+    cfg = replace(_cfg(eval_cosine_baseline=True, condition_heads=True), eval_policies=("policy", "greedy_cos",
+                                                                                         "random"))
+    task = _CheckpointLikeTask(cfg, rl=_rl(reward="fractional"))
+    task.source = _pretraining_source()
+    dev = torch.device("cpu")
+    model, head = task.build_model(dev)
+    assert model.scene is None  # as the frozen checkpoint
+    joint = task.build_policy(model, device=dev, canvas_grid=G, generator=torch.Generator().manual_seed(0))
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=dev, step=0, joint=joint)
+    # the scene head + standardizer are the source's, exactly
+    src = task.source
+    for name, mod in (("norm", src.scene_patches_head["norm"]), ("proj", src.scene_patches_head["proj"]),
+                      ("std", src.scene_standardizers[str(G)])):
+        for k, v in mod.state_dict().items():
+            assert torch.equal(model.scene[name].state_dict()[k], v), (name, k)
+    T = cfg.n_timesteps
+    for p in ("policy", "greedy_cos", "random"):
+        for t in range(T):
+            assert f"found_cos_cell_t{t}_{p}" in out and 0.0 <= out[f"presence_auc_cos_t{t}_{p}"] <= 1.0
+        assert f"hit_t{T - 1}_{p}" in out and f"presence_auc_t{T - 1}_{p}" in out  # the head's AUC, to compare
+    # all rules share t0 (the centred glimpse): the same cosine guess and presence score there
+    assert out["found_cos_t0_greedy_cos"] == out["found_cos_t0_random"] == out["found_cos_t0_policy"]
+    assert out["presence_auc_cos_t0_greedy_cos"] == out["presence_auc_cos_t0_random"]
+
+    # greedy_cos steers on the cosine map (its max = cos_max), greedy on the heatmap
+    batch = task.build_val_loader()[0]
+    targets = resolve_cue(model, task._cue_of(batch, dev, model, "text"))
+    seen: list = []
+    greedy = task._greedy(G)
+
+    def spy(sel, ctx, m, visited):
+        seen.append(m)
+        return greedy(sel, ctx, m, visited)
+
+    kw = dict(model=model, images=batch["image"], targets=targets, boxes=batch["boxes"], T=T, cg=G, amp=nullcontext())
+    _, _, chk = task._rollout_metrics(**kw, choose=spy, choose_on_cosine=True)
+    assert len(seen) == T - 1
+    for t, m in enumerate(seen):
+        assert torch.equal(m.flatten(1).max(-1).values, chk["cos_max"][t])
+    seen.clear()
+    rec: list = []
+    task._viz_index = lambda boxes: torch.arange(boxes.shape[0])
+    task._viz_capture = lambda model, **k: k["logits"]
+    task._rollout_metrics(**kw, choose=spy, record=rec)
+    assert all(torch.equal(m, r) for m, r in zip(seen, rec))
+
+    # a backbone that moved (trained) is refused: the source's scene head would not fit it
+    model2, head2 = task.build_model(dev)
+    with torch.no_grad():
+        next(model2.canvit.parameters()).add_(1e-3)
+    with pytest.raises(ValueError, match="weights differ from tiny"):
+        task.evaluate(model=model2, head=head2, val_loader=task.build_val_loader(), device=dev, step=0, joint=joint)
+    # greedy_cos without the cosine baseline is refused at config time
+    with pytest.raises(ValueError, match="greedy_cos"):
+        replace(_cfg(), eval_policies=("greedy_cos",))
+
+
+def test_roc_auc_equals_the_pairwise_count_with_ties():
+    from canvit.search.loss import roc_auc
+    g = torch.Generator().manual_seed(0)
+    s = torch.randint(0, 6, (200,), generator=g).float()  # many ties
+    y = torch.rand(200, generator=g) < 0.4
+    pos, neg = s[y], s[~y]
+    pairwise = ((pos[:, None] > neg[None]).double() + 0.5 * (pos[:, None] == neg[None]).double()).mean().item()
+    assert roc_auc(s, y) == pytest.approx(pairwise, abs=1e-12)
+    assert roc_auc(torch.arange(4.0), torch.tensor([False, False, True, True])) == 1.0
+    import math
+    assert math.isnan(roc_auc(torch.ones(3), torch.ones(3, dtype=torch.bool)))  # one class only

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import cast, get_args
 
+import torch
 from torch import nn
 
 from canvit.core.backbone import BackboneName, create_backbone
@@ -64,12 +65,47 @@ class CanViTForVisualSearch(nn.Module):
             self.head_cond = nn.Linear(bb.embed_dim, cond_dim) if film else None
             self.scene: nn.ModuleDict | None = None
             if self.prompt_kw.get("scene_grid") is not None:
-                from canvit.core.standardizers import PatchStandardizer
-                teacher_dim = self.prompt_kw["teacher_dim"]
-                self.scene = nn.ModuleDict({
-                    "norm": nn.LayerNorm(self.canvit.canvas_dim),
-                    "proj": nn.Linear(self.canvit.canvas_dim, teacher_dim),
-                    "std": PatchStandardizer(grid_size=self.prompt_kw["scene_grid"], embed_dim=teacher_dim)})
+                self.scene = self._scene_modules(self.prompt_kw["teacher_dim"], self.prompt_kw["scene_grid"])
+
+    def _scene_modules(self, teacher_dim: int, grid: int) -> nn.ModuleDict:
+        from canvit.core.standardizers import PatchStandardizer
+        return nn.ModuleDict({"norm": nn.LayerNorm(self.canvit.canvas_dim),
+                              "proj": nn.Linear(self.canvit.canvas_dim, teacher_dim),
+                              "std": PatchStandardizer(grid_size=grid, embed_dim=teacher_dim)})
+
+    def _load_scene_from(self, pretrained: CanViTForPretraining, grid: int, source: str) -> None:
+        assert self.scene is not None
+        g = str(grid)
+        if g not in pretrained.scene_standardizers:
+            raise ValueError(f"{source} has scene standardizers for grids "
+                             f"{list(pretrained.scene_standardizers.keys())}, not {g}")
+        self.scene["norm"].load_state_dict(pretrained.scene_patches_head["norm"].state_dict())
+        self.scene["proj"].load_state_dict(pretrained.scene_patches_head["proj"].state_dict())
+        self.scene["std"].load_state_dict(pretrained.scene_standardizers[g].state_dict())
+
+    def attach_scene_head(self, pretrained: CanViTForPretraining, *, grid: int, source: str) -> None:
+        """The cosine baseline on a prompt-cued checkpoint trained WITHOUT the scene head (``scene_grid`` None):
+        add ``pretrained``'s scene head + grid standardizer (``pretrained`` = the backbone the run started from,
+        ``cfg.model_repo``). Valid only for a frozen backbone, so this model's CanViT weights must EQUAL the
+        source's (every tensor, exactly); refused otherwise. Eval only: the checkpoint's ``model_config`` is not
+        changed."""
+        if self.prompt_kw is None or self.scene is not None:
+            raise ValueError("attach_scene_head: a prompt-cued model without a scene head only")
+        src = {k: v for k, v in pretrained.state_dict().items()
+               if not any(k.startswith(p) for p in PRETRAINING_ONLY_PREFIXES)}
+        own = self.canvit.state_dict()
+        if set(src) != set(own):
+            raise ValueError(f"{source}: its CanViT keys differ from the checkpoint's "
+                             f"({sorted(set(src) ^ set(own))[:5]} ...): not the backbone this run started from")
+        diff = [k for k in own if not torch.equal(own[k].detach().cpu(), src[k].detach().cpu())]
+        if diff:
+            raise ValueError(f"the checkpoint's CanViT weights differ from {source} in {len(diff)} tensors (e.g. "
+                             f"{diff[:3]}): a trained backbone, so the source's scene head does not fit it")
+        dev = next(self.canvit.parameters()).device
+        self.scene = self._scene_modules(pretrained.cfg.teacher_dim, grid).to(dev)
+        self._load_scene_from(pretrained, grid, source)
+        log.info("cosine baseline: scene head + grid-%d standardizer from %s (CanViT weights equal: %d tensors)",
+                 grid, source, len(own))
 
     def init_state(self, *, batch_size: int, canvas_grid_size: int):
         return self.canvit.init_state(batch_size=batch_size, canvas_grid_size=canvas_grid_size)
@@ -120,11 +156,5 @@ class CanViTForVisualSearch(nn.Module):
         assert not missing, f"Missing CanViT keys: {missing}"
         assert not unexpected, f"Unexpected CanViT keys: {unexpected}"
         if getattr(model, "scene", None) is not None:
-            g = str(model.prompt_kw["scene_grid"])  # type: ignore[index]
-            if g not in pretrained.scene_standardizers:
-                raise ValueError(f"{pretrained_repo} has scene standardizers for grids "
-                                 f"{list(pretrained.scene_standardizers.keys())}, not {g}")
-            model.scene["norm"].load_state_dict(pretrained.scene_patches_head["norm"].state_dict())
-            model.scene["proj"].load_state_dict(pretrained.scene_patches_head["proj"].state_dict())
-            model.scene["std"].load_state_dict(pretrained.scene_standardizers[g].state_dict())
+            model._load_scene_from(pretrained, model.prompt_kw["scene_grid"], pretrained_repo)  # type: ignore[index]
         return model

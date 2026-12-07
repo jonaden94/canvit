@@ -129,7 +129,12 @@ Owner decisions of 2026-11-26, revised 2026-12-02 (tokens, input scale, cell met
   box) and the 10 % square criterion are logged too. Only the policy rule by default, no
   automatic random pass (list `--cfg.eval-policies policy random` or run `harness.evaluate` for a baseline; a run
   without a policy must list a rule). `--cfg.prompt.eval-cosine-baseline`: the zero-shot
-  baseline (cosine of the predicted DINOv3 features and the prompt), `found_cos_*`.
+  baseline (cosine of the predicted DINOv3 features and the prompt), `found_cos_*`, its presence score (the map's
+  maximum) as `presence_auc_cos_*` next to the presence head's `presence_auc_*` (ROC AUC, threshold-free), and the
+  rule `greedy_cos` (fixate the cosine map's argmax, never revisit a cell): with `greedy_cos` or `random` fixations
+  the baseline is training-free and active. A checkpoint trained without the scene head (frozen backbone, e.g.
+  exp48-frozen) takes it from `--cfg.model-repo` (recorded in the run config) at evaluation, refused unless the
+  checkpoint's CanViT weights equal that source's exactly.
 - **With `--cfg.retina all` / the saccade cost** (main's options): validation runs every retina, the prompt types
   inside each one; `eval.jsonl` holds `<retina>/<type>/<key>`, and the plain keys (best.pt's `found_cell_mean_policy`) are
   the mean over retinas of the mean over types. A beta-conditioned saccade cost appends beta to the policy's FiLM

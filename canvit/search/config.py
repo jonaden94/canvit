@@ -152,7 +152,9 @@ class PromptConfig:
     """``--cfg.head xattn``: attention heads per layer."""
     eval_cosine_baseline: bool = False
     """Also report the zero-shot baseline: heatmap = cosine of the canvas's predicted DINOv3 patch features and the
-    raw prompt vector (needs the pretraining scene head, kept for it)."""
+    raw prompt vector (needs the pretraining scene head, kept for it). A checkpoint trained without it (a frozen
+    backbone, e.g. exp48-frozen) gets it from ``--cfg.model-repo`` at evaluation, only if its CanViT weights equal
+    that source's. Adds ``found_cos*``, ``presence_auc_cos`` / ``presence_auc`` and the rule ``greedy_cos``."""
 
 
 @dataclass
@@ -253,6 +255,8 @@ class SearchConfig:
     """Fixation policies run at every validation. ``random``: seeded random fixations.
     ``greedy``: the argmax of the current task heatmap, never revisiting a cell.
     ``policy``: the learned scorer's argmax (skipped when no policy is trained).
+    ``greedy_cos`` (prompt-cued, needs ``--cfg.prompt.eval-cosine-baseline``): the argmax of the zero-shot cosine
+    map, never revisiting a cell; with the cosine guess, a training-free active baseline.
     None = all three for ``prompt.cue='class'``; ``('policy',)`` for ``'prompt'`` (a full release validation per
     rule takes long; owner 2026-11-26: no automatic random passes, list a baseline rule or run ``harness.evaluate``)."""
     overlap_box_frac: float = 0.1
@@ -314,6 +318,9 @@ class SearchConfig:
             raise ValueError(f"--cfg.prompt.train-timesteps {t} must be >= 1")
         if self.eval_policies is None:
             self.eval_policies = ("policy",) if prompt else ("random", "greedy", "policy")
+        if "greedy_cos" in self.eval_policies and not (prompt and self.prompt.eval_cosine_baseline):
+            raise ValueError("--cfg.eval-policies greedy_cos follows the zero-shot cosine map: it needs "
+                             "--cfg.prompt.cue prompt and --cfg.prompt.eval-cosine-baseline")
 
 
 # FoAViS's entropy target was 3.5 nats on a 64x64 policy grid. The same spatial spread on

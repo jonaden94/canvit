@@ -128,3 +128,18 @@ def square_overlaps_box(points: Tensor, boxes: Tensor, *, box_frac: float) -> Te
     ix = (torch.minimum(px + half, b[..., 2]) - torch.maximum(px - half, b[..., 0])).clamp_min(0)
     iy = (torch.minimum(py + half, b[..., 3]) - torch.maximum(py - half, b[..., 1])).clamp_min(0)
     return ((ix * iy > 0) & valid).any(-1)
+
+
+def roc_auc(scores: Tensor, labels: Tensor) -> float:
+    """ROC AUC of ``scores`` [N] for the boolean ``labels`` [N] (Mann-Whitney U with average ranks for ties): the
+    probability that a positive scores above a negative, ties counting half. NaN without both classes."""
+    s, y = scores.double().flatten(), labels.bool().flatten()
+    n_pos, n_neg = int(y.sum()), int((~y).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = s.argsort()
+    _, inv, counts = torch.unique_consecutive(s[order], return_inverse=True, return_counts=True)
+    avg_rank = counts.cumsum(0).double() - (counts.double() - 1) / 2  # 1-based average rank of each tie group
+    ranks = torch.empty_like(s)
+    ranks[order] = avg_rank[inv]
+    return float((ranks[y].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))

@@ -35,6 +35,7 @@ from .loss import (
     per_image_loss,
     percent_label,
     presence_loss,
+    roc_auc,
     square_overlaps_box,
     target_map,
 )
@@ -781,7 +782,8 @@ class SearchRunTask:
 
     # --- evaluation --------------------------------------------------------
     def _rollout_metrics(self, *, model, images, targets, boxes, T, cg, amp, choose=None, joint=None,
-                         record: list | None = None, scene_target: Tensor | None = None):
+                         record: list | None = None, scene_target: Tensor | None = None,
+                         choose_on_cosine: bool = False):
         """One closed-loop episode of ``T`` glimpses.
 
         t0 is the centred fixation. Later fixations come from ``choose(t, logits, visited)``
@@ -790,7 +792,9 @@ class SearchRunTask:
         heatmap KL [B], the presence logit [B] (None without a presence head), and a dict of
         per-timestep [B] bool checks: ``argmax_in`` / ``argmax_overlap`` (the task head's
         argmax inside the target box / its ``overlap_box_frac`` square overlapping it / its canvas cell
-        overlapping it) and ``fix_in`` / ``fix_overlap`` / ``fix_cell`` (the same for fixation t)."""
+        overlapping it) and ``fix_in`` / ``fix_overlap`` / ``fix_cell`` (the same for fixation t). With the cosine
+        baseline also ``cos_*`` (the cosine map's argmax) and ``cos_max`` (its maximum, the baseline's presence
+        score); ``choose_on_cosine``: ``choose`` gets the cosine map instead of the heatmap (rule ``greedy_cos``)."""
         from canvit.harness.rollout.eval_viewpoints import deploy_rollout_viewpoints
         from canvit.harness.rollout.engine import _to_vp
 
@@ -800,12 +804,15 @@ class SearchRunTask:
         presences: list[Tensor | None] = []
         checks: dict[str, list[Tensor]] = {k: [] for k in ("argmax_in", "argmax_overlap", "argmax_cell", "fix_in",
                                                             "fix_overlap", "fix_cell", "cos_in", "cos_overlap",
-                                                            "cos_cell", "scene_cos", "saccade_len")}
+                                                            "cos_cell", "cos_max", "scene_cos", "saccade_len")}
         prev_centre: list[Tensor] = []  # the previous fixation, for the saccade length
         cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
         frac = self.cfg.overlap_box_frac
         visited = torch.zeros(B, cg * cg, dtype=torch.bool, device=images.device)
         last_logits: list[Tensor] = []
+        last_cos: list[Tensor] = []  # the cosine map [B, cg, cg] (rule greedy_cos)
+        if choose_on_cosine and not cosine:
+            raise ValueError("fixation rule greedy_cos needs --cfg.prompt.eval-cosine-baseline")
 
         def mark(vp: Viewpoint) -> None:
             cy, cx = vp.centers[:, 0], vp.centers[:, 1]
@@ -845,6 +852,8 @@ class SearchRunTask:
                     checks["cos_in"].append(inside_box(g_cos, boxes))
                     checks["cos_overlap"].append(square_overlaps_box(g_cos, boxes, box_frac=frac))
                     checks["cos_cell"].append(cell_overlaps_box(g_cos, boxes, grid=cg))
+                    checks["cos_max"].append(cos.max(-1).values)
+                    last_cos[:] = [cos.view(B, cg, cg)]
             if record is not None:
                 idx = self._viz_index(boxes)
                 record.append(self._viz_capture(model, hidden=hidden, logits=logits[idx],
@@ -869,7 +878,7 @@ class SearchRunTask:
             for t in range(T):
                 state = advance(vp, state, t)
                 if t < T - 1:
-                    vp = choose(sel, ctx, last_logits[0], visited)
+                    vp = choose(sel, ctx, (last_cos if choose_on_cosine else last_logits)[0], visited)
         return losses, presences, checks
 
     def _greedy(self, cg: int):
@@ -910,6 +919,8 @@ class SearchRunTask:
         ``presence_acc`` (and ``found_mean``) per retina), and its figures under ``visualization/<retina>/``."""
         T = self.cfg.n_timesteps
         pct = percent_label(self.cfg.overlap_box_frac)
+        if self._prompt_mode and self.cfg.prompt.eval_cosine_baseline and getattr(model, "scene", None) is None:
+            self._attach_scene_head(model)  # a checkpoint trained without it (frozen backbone): after its load
         policies = [p for p in self.cfg.eval_policies if p != "policy" or joint is not None]
         if not policies:
             raise ValueError(f"no fixation rule to validate: --cfg.eval-policies {self.cfg.eval_policies} without a "
@@ -950,6 +961,19 @@ class SearchRunTask:
         if tracker is not None:
             tracker.log_metrics({f"overview/{k}": v for k, v in self._overview(full, T, pct).items()}, step=step)
         return out
+
+    def _attach_scene_head(self, model) -> None:
+        """The cosine baseline on a checkpoint without the pretraining scene head: take it from ``cfg.model_repo``
+        (the run's recorded backbone source), refused unless the checkpoint's CanViT weights equal it
+        (``CanViTForVisualSearch.attach_scene_head``)."""
+        if not self.cfg.model_repo:
+            raise ValueError("--cfg.prompt.eval-cosine-baseline on a checkpoint without the scene head needs "
+                             "--cfg.model-repo (the pretraining checkpoint the run started from)")
+        model.attach_scene_head(self._scene_source(), grid=self.canvas_grid(model), source=self.cfg.model_repo)
+
+    def _scene_source(self):
+        from canvit.core.model_source import load_pretraining
+        return load_pretraining(self.cfg.model_repo)
 
     def _evaluate_types(self, *, policies, viz_prefix: str = "", **kw) -> tuple[dict, dict]:
         """One validation (one retina): a single :meth:`_evaluate_pass`, or for prompt-cued search one per prompt
@@ -1018,7 +1042,10 @@ class SearchRunTask:
         ``eval/`` -- ``loss`` / ``found`` / ``hit`` / ``correct_found`` / ``presence_acc`` at every
         glimpse and the rest at the last glimpse only; ``tracker`` additionally gets a short
         ``overview/`` section (``_overview``). Prompt-cued extras: ``found_cos`` (zero-shot cosine
-        baseline) and ``scene_cos`` (distill), when on."""
+        baseline) and ``scene_cos`` (distill), when on. With the cosine baseline also ``presence_auc_cos``
+        (ROC AUC of the cosine map's maximum, present vs absent: the baseline's presence, threshold-free) and
+        ``presence_auc`` (the same for the presence head's logit, to compare), at every glimpse; the rule
+        ``greedy_cos`` fixates the cosine map's argmax (a training-free active baseline)."""
         T = self.cfg.n_timesteps
         cg = self.canvas_grid(model)
         amp: Any = nullcontext()
@@ -1036,6 +1063,11 @@ class SearchRunTask:
             crit |= {"found_cos": ("cos_in", False), f"found_cos_{pct}": ("cos_overlap", False),
                      "found_cos_cell": ("cos_cell", False)}
         distill = self._prompt_mode and self.cfg.prompt.distill_weight > 0
+        cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
+        # presence AUCs (cosine baseline): per rule and glimpse, the scores of every trial, and the labels
+        auc_cos: dict[str, list[list[Tensor]]] = {p: [[] for _ in range(T)] for p in policies}
+        auc_head: dict[str, list[list[Tensor]]] = {p: [[] for _ in range(T)] for p in policies}
+        auc_labels: list[Tensor] = []
         scene_cos = {p: 0.0 for p in policies}
         keys = ("kl", "tpos", "tneg", "fpos", "sac", *crit, *(f"correct_{c}" for c in crit))
         sums = {p: {k: [0.0] * T for k in keys} for p in policies}
@@ -1073,6 +1105,8 @@ class SearchRunTask:
                 scene_target = self._teacher_scene(images, model) if distill else None
                 n_tp += int(present.sum())
                 n_ta += int((~present).sum())
+                if cosine:
+                    auc_labels.append(present.cpu())
                 for p in policies:
                     record = [] if (do_viz and vb == 0) else None
                     kw = dict(model=model, images=images, targets=targets, boxes=boxes, T=T, cg=cg, amp=amp,
@@ -1083,11 +1117,18 @@ class SearchRunTask:
                         losses, pres, chk = self._rollout_metrics(**kw, choose=self._greedy(cg))
                     elif p == "random":
                         losses, pres, chk = self._rollout_metrics(**kw, choose=self._random)
+                    elif p == "greedy_cos":
+                        losses, pres, chk = self._rollout_metrics(**kw, choose=self._greedy(cg), choose_on_cosine=True)
                     else:
                         raise ValueError(f"unknown eval policy {p!r}")
                     s = sums[p]
                     if distill:
                         scene_cos[p] += chk["scene_cos"][T - 1].sum().item()
+                    if cosine:
+                        for t in range(T):
+                            auc_cos[p][t].append(chk["cos_max"][t].float().cpu())
+                            if pres[t] is not None:
+                                auc_head[p][t].append(pres[t].float().cpu())
                     reached = {c: torch.zeros_like(present) for c in crit}
                     for t in range(T):
                         said = pres[t] > 0 if pres[t] is not None else None  # p(present) > 0.5
@@ -1150,6 +1191,12 @@ class SearchRunTask:
                 full[f"saccade_len_t{t}_{p}"] = s["sac"][t] / max(n, 1)
             if T > 1:
                 full[f"saccade_len_{p}"] = sum(s["sac"][1:]) / max(n * (T - 1), 1)
+            if cosine and auc_labels:
+                labels = torch.cat(auc_labels)
+                for t in range(T):
+                    full[f"presence_auc_cos_t{t}_{p}"] = roc_auc(torch.cat(auc_cos[p][t]), labels)
+                    if auc_head[p][t]:
+                        full[f"presence_auc_t{t}_{p}"] = roc_auc(torch.cat(auc_head[p][t]), labels)
         band_keys: list[str] = []
         if has_bands:
             for p in policies:
@@ -1170,7 +1217,8 @@ class SearchRunTask:
         # ordered by metric, then fixation rule, then glimpse (W&B shows panels in log order)
         out = {f"{k}_t{t}_{p}": full[f"{k}_t{t}_{p}"]
                for k in names for p in policies for t in range(T) if k in per_glimpse or t == T - 1}
-        out |= {k: v for k, v in full.items() if k.startswith(("found_cos", "scene_cos", "saccade_len"))}
+        out |= {k: v for k, v in full.items() if k.startswith(("found_cos", "scene_cos", "saccade_len",
+                                                                 "presence_auc"))}
         return full, out | {k: full[k] for k in band_keys}
 
     @staticmethod
