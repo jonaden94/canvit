@@ -15,6 +15,8 @@
 #           share 0 above; tyro takes the last flag), prompt tokens 2x2 (text = one token + 3 masked slots; empty
 #           visual cells masked). vmix validates text and visual (two passes), vonly visual only. Smokes 17838674-6:
 #           0.79 s/step, 18.6 GB (canvit_claude/canvit/search/release_v4/plan.md section 9)
+#   v5-vmix / v5-vonly  (row 7, Jonathan 2026-12-07) = vmix / vonly on basic-v5 (basic-v4 without picture cues from val
+#           pictures or their near-duplicates; vmix / vonly on v4 were cancelled for that). Run names exp48-v5-<arm>-s<seed>
 #   frozen  the backbone is frozen; the prompt enters through the FiLM heads and the policy only (no AdaLN, no
 #           tokens: the frozen backbone records no graph, so they would get no gradient); chunked BPTT 2 frees the
 #           head and policy graphs every 2 glimpses (SearchRunTask.bptt_for)
@@ -26,7 +28,7 @@
 # PRINT_ARGS=1 ARM=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
 
-ARM="${ARM:?ARM=ft|ft2a|vmix|vonly|frozen}"
+ARM="${ARM:?ARM=ft|ft2a|vmix|vonly|v5-vmix|v5-vonly|frozen}"
 SEED="${SEED:?SEED}"
 RUN_GROUP=jon_exp48_search_v4
 RUN_NAME=exp48-$ARM-s$SEED
@@ -40,7 +42,10 @@ MEM="${MEM:-64G}"
 NGPU=1
 TASK=search
 CKPT=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs/jon_exp38_multi_retina/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
-RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v4
+case $ARM in
+  v5-*) RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v5 ;;
+  *)    RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v4 ;;
+esac
 [ -f "$CKPT" ] || { echo "REFUSING: $CKPT missing"; exit 1; }
 [ -f "$RELEASE/meta.json" ] || { echo "REFUSING: $RELEASE missing"; exit 1; }
 
@@ -59,8 +64,8 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
 case $ARM in
   ft)     ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5" ;;
   ft2a)   ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone" ;;
-  vmix)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
-  vonly)  ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 1.0" ;;
+  vmix|v5-vmix)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  vonly|v5-vonly) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 1.0" ;;
   frozen) ARM_ARGS="--spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
