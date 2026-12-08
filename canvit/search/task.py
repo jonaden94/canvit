@@ -903,11 +903,11 @@ class SearchRunTask:
                     vp = choose(sel, ctx, (last_cos if choose_on_cosine else last_logits)[0], visited)
         return losses, presences, checks
 
-    def _greedy(self, cg: int):
-        """Fixate the current heatmap's argmax among cells not yet visited."""
+    def _greedy(self, cg: int, revisit: bool = False):
+        """Fixate the current heatmap's argmax among cells not yet visited (``revisit``: any cell)."""
         def choose(sel, ctx, logits, visited):
             B = logits.shape[0]
-            idx = logits.flatten(1).masked_fill(visited, float("-inf")).argmax(-1)
+            idx = (logits.flatten(1) if revisit else logits.flatten(1).masked_fill(visited, float("-inf"))).argmax(-1)
             c = (torch.arange(cg, device=logits.device, dtype=torch.float32) + 0.5) * (2.0 / cg) - 1.0
             centers = torch.stack([c[idx // cg], c[idx % cg]], dim=-1)  # (y, x)
             scales, _ = sel.view_scales(rollout_scales=ctx.rollout_scales, batch_size=B, device=logits.device)
@@ -1175,6 +1175,9 @@ class SearchRunTask:
                         losses, pres, chk = self._rollout_metrics(**kw, choose=self._random)
                     elif p == "greedy_cos":
                         losses, pres, chk = self._rollout_metrics(**kw, choose=self._greedy(cg), choose_on_cosine=True)
+                    elif p == "greedy_cos_revisit":
+                        losses, pres, chk = self._rollout_metrics(**kw, choose=self._greedy(cg, revisit=True),
+                                                                  choose_on_cosine=True)
                     else:
                         raise ValueError(f"unknown eval policy {p!r}")
                     s = sums[p]

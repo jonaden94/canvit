@@ -622,7 +622,7 @@ class _CheckpointLikeTask(_TinyPromptTask):
 
 def test_cosine_baseline_attaches_the_source_scene_head_and_greedy_cos_follows_the_cosine_map():
     cfg = replace(_cfg(eval_cosine_baseline=True, condition_heads=True), eval_policies=("policy", "greedy_cos",
-                                                                                         "random"))
+                                                                                         "random", "greedy_cos_revisit"))
     task = _CheckpointLikeTask(cfg, rl=_rl(reward="fractional"))
     task.source = _pretraining_source()
     dev = torch.device("cpu")
@@ -637,7 +637,7 @@ def test_cosine_baseline_attaches_the_source_scene_head_and_greedy_cos_follows_t
         for k, v in mod.state_dict().items():
             assert torch.equal(model.scene[name].state_dict()[k], v), (name, k)
     T = cfg.n_timesteps
-    for p in ("policy", "greedy_cos", "random"):
+    for p in ("policy", "greedy_cos", "random", "greedy_cos_revisit"):
         for t in range(T):
             assert f"found_cos_cell_t{t}_{p}" in out and 0.0 <= out[f"presence_auc_cos_t{t}_{p}"] <= 1.0
         assert f"hit_t{T - 1}_{p}" in out and f"presence_auc_t{T - 1}_{p}" in out  # the head's AUC, to compare
@@ -676,6 +676,25 @@ def test_cosine_baseline_attaches_the_source_scene_head_and_greedy_cos_follows_t
     # greedy_cos without the cosine baseline is refused at config time
     with pytest.raises(ValueError, match="greedy_cos"):
         replace(_cfg(), eval_policies=("greedy_cos",))
+    with pytest.raises(ValueError, match="greedy_cos"):
+        replace(_cfg(), eval_policies=("greedy_cos_revisit",))
+
+
+def test_greedy_revisit_may_fixate_a_visited_cell():
+    """``greedy_cos`` skips visited cells; ``greedy_cos_revisit`` takes the argmax wherever it is."""
+    from types import SimpleNamespace
+    task = SearchRunTask(_cfg(), rl=_rl())
+    sel = SimpleNamespace(view_scales=lambda **k: (torch.ones(1), None))
+    m = torch.zeros(1, G, G)
+    m[0, 1, 2] = 5.0  # the max, already visited
+    m[0, 0, 0] = 1.0  # the best unvisited cell
+    visited = torch.zeros(1, G * G, dtype=torch.bool)
+    visited[0, 1 * G + 2] = True
+    c = (torch.arange(G, dtype=torch.float32) + 0.5) * (2.0 / G) - 1.0
+    vp = task._greedy(G)(sel, SimpleNamespace(rollout_scales=None), m, visited)
+    assert torch.equal(vp.centers[0], torch.stack([c[0], c[0]]))
+    vp = task._greedy(G, revisit=True)(sel, SimpleNamespace(rollout_scales=None), m, visited)
+    assert torch.equal(vp.centers[0], torch.stack([c[1], c[2]]))
 
 
 def test_roc_auc_equals_the_pairwise_count_with_ties():

@@ -283,6 +283,7 @@ class SearchConfig:
     ``policy``: the learned scorer's argmax (skipped when no policy is trained).
     ``greedy_cos`` (prompt-cued, needs ``--cfg.prompt.eval-cosine-baseline``): the argmax of the zero-shot cosine
     map, never revisiting a cell; with the cosine guess, a training-free active baseline.
+    ``greedy_cos_revisit``: the same, but any cell may be fixated again (the canvas update moves the max).
     None = all three for ``prompt.cue='class'``; ``('policy',)`` for ``'prompt'`` (a full release validation per
     rule takes long; owner 2026-11-26: no automatic random passes, list a baseline rule or run ``harness.evaluate``)."""
     overlap_box_frac: float = 0.1
@@ -356,7 +357,7 @@ class SearchConfig:
             raise ValueError("--cfg.prompt.cosine-map needs --cfg.prompt.cue prompt (the prompt's raw vector)")
         if self.prompt.cosine_map and self.head == "xattn":
             raise ValueError("--cfg.prompt.cosine-map adds to the FiLM head's logits (unet / linear), not xattn")
-        if "greedy_cos" in self.eval_policies and not (prompt and self.prompt.eval_cosine_baseline):
+        if {"greedy_cos", "greedy_cos_revisit"} & set(self.eval_policies) and not (prompt and self.prompt.eval_cosine_baseline):
             raise ValueError("--cfg.eval-policies greedy_cos follows the zero-shot cosine map: it needs "
                              "--cfg.prompt.cue prompt and --cfg.prompt.eval-cosine-baseline")
         if self.prompt.eval_single_visual_cue and not (self.prompt.visual_share > 0 if prompt else self.visual_prompts):
