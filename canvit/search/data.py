@@ -291,7 +291,7 @@ def _with_test_prompts(cfg: SearchConfig, recs: list[SearchRecord]):
     from dataclasses import replace
 
     from .release import PrototypePrompts, VisualPrompts, coco_prototype_boxes, coco_test_prompts, log_prototypes
-    if cfg.prompt.eval_visual_prototype:  # one prototype per category instead of one instance per trial
+    if not cfg.prompt.eval_single_visual_cue:  # the average picture cue per category (default, 2026-12-08)
         proto = PrototypePrompts(VisualPrompts(cfg.release_dir), coco_prototype_boxes(cfg.release_dir))
         log_prototypes(proto)
         return [replace(r, vp_idx=proto.index(r.text)) for r in recs], proto

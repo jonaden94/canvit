@@ -394,12 +394,12 @@ def test_coco_test_prompts_are_the_smallest_hash(fake_vp_release):
 
 
 def test_coco_visual_prompts_for_eval_only(fake_cs18, fake_vp_release):
-    from canvit.search.config import SearchConfig
+    from canvit.search.config import PromptConfig, SearchConfig
     from canvit.search.data import make_search_loaders, make_search_val_loader
 
     root, _ = fake_cs18
     cfg = SearchConfig(data_root=root, release_dir=fake_vp_release, visual_prompts=True, num_workers=0,
-                       eval_batch_size=4)
+                       eval_batch_size=4, prompt=PromptConfig(eval_single_visual_cue=True))
     with pytest.raises(ValueError, match="TEST only"):
         make_search_loaders(cfg)
     loader, classes = make_search_val_loader(cfg)
@@ -411,51 +411,175 @@ def test_coco_visual_prompts_for_eval_only(fake_cs18, fake_vp_release):
         assert rec.vp_idx in by_cat.get(rec.text, {-1})
 
 
-# --- training-free baseline (average picture cue): class prototypes (row 11, 2026-12-07) ----------------------
+# --- the average picture cue: class prototypes (row 11 2026-12-07: 1x1 only; row 7 2026-12-08: every cell, the
+# default of release val and the COCO-Search18 test) ---------------------------------------------------------------
 
-def _proto(feat: np.ndarray, idx) -> np.ndarray:
-    """The reference: mean of the L2-normalised float32 1x1 cells, L2-normalised again."""
-    x = feat[list(idx), 0].astype(np.float32)
-    m = (x / np.linalg.norm(x, axis=1, keepdims=True)).mean(0)
-    return m / np.linalg.norm(m)
+def _proto(feat: np.ndarray, idx, cell: int = 0) -> np.ndarray:
+    """The reference: mean of the L2-normalised float32 cells (an all-zero cell adds nothing), L2-normalised again."""
+    x = feat[list(idx), cell].astype(np.float32)
+    n = np.linalg.norm(x, axis=1, keepdims=True)
+    m = (x / np.where(n > 0, n, 1)).mean(0)
+    return m / np.linalg.norm(m) if np.linalg.norm(m) > 0 else m
 
 
-def test_prototype_prompts_are_the_normalised_mean_1x1_cell(fake_vp_release):
+def _proto_1x1_before(feat, idx) -> torch.Tensor:
+    """PrototypePrompts' 1x1 cell as computed before 2026-12-08 (canvit 8101c40), verbatim."""
+    x = torch.from_numpy(np.asarray(feat[np.sort(idx), 0], dtype=np.float32))
+    return torch.nn.functional.normalize(torch.nn.functional.normalize(x, dim=-1).mean(0), dim=0)
+
+
+@pytest.fixture
+def vp_release_with_holes(fake_vp_release, tmp_path):
+    """fake_vp_release with box 4 covering only the 1x1 cell and the 2x2 cells (zeros + coverage 0 in the 3x3
+    cells) and box 2 not covering 2x2 cell 1 (index 1): a cell some boxes miss, and the 3x3 cells of key {4}, which
+    no box covers."""
+    import shutil
+    root = tmp_path / "rel"
+    shutil.copytree(fake_vp_release, root)
+    f = np.load(root / "vp_features.npy")
+    b = pd.read_parquet(root / "vp_boxes.parquet")
+    cov = np.stack(b["coverage"].to_numpy())
+    f[4, 5:], cov[4, 5:] = 0, 0
+    f[2, 1], cov[2, 1] = 0, 0
+    np.save(root / "vp_features.npy", f)
+    b["coverage"] = list(cov)
+    b.to_parquet(root / "vp_boxes.parquet")
+    return root
+
+
+def test_prototype_prompts_average_every_cell(vp_release_with_holes):
     import pickle
 
     from canvit.search.release import PrototypePrompts, VisualPrompts
-    full = np.load(fake_vp_release / "vp_features.npy")
-    p = pickle.loads(pickle.dumps(PrototypePrompts(VisualPrompts(fake_vp_release),
-                                                   {"bowl": np.array([1]), "bottle": np.array([4, 0, 2])})))
-    assert p.keys == ["bottle", "bowl"] and p.n_boxes.tolist() == [3, 1] and p.index("tv") == -1
-    for key, idx in (("bottle", (0, 2, 4)), ("bowl", (1,))):
+    root = vp_release_with_holes
+    full = np.load(root / "vp_features.npy")
+    cov = np.stack(pd.read_parquet(root / "vp_boxes.parquet")["coverage"].to_numpy())
+    boxes = {"bowl": np.array([1]), "bottle": np.array([4, 0, 2]), "only4": np.array([4])}
+    p = pickle.loads(pickle.dumps(PrototypePrompts(VisualPrompts(root), boxes)))
+    assert p.keys == ["bottle", "bowl", "only4"] and p.n_boxes.tolist() == [3, 1, 1] and p.index("tv") == -1
+    for key, idx in (("bottle", (0, 2, 4)), ("bowl", (1,)), ("only4", (4,))):
         s = p.sample(p.index(key))
-        assert s["vp_valid"] and s["vp_feat"].shape == (14, 768) and s["vp_cov"].tolist() == [1.0] + [0.0] * 13
-        np.testing.assert_allclose(s["vp_feat"][0].numpy(), _proto(full, idx), rtol=0, atol=1e-6)
-        assert not s["vp_feat"][1:].any()
+        assert s["vp_valid"] and s["vp_feat"].shape == (14, 768) and s["vp_feat"].dtype == torch.float32
+        # the 1x1 cell: bit-identical to the prototype before 2026-12-08, coverage 1
+        assert torch.equal(s["vp_feat"][0], _proto_1x1_before(full, np.array(idx))) and s["vp_cov"][0] == 1.0
+        for c in range(1, 14):
+            np.testing.assert_allclose(s["vp_feat"][c].numpy(), _proto(full, idx, c), rtol=0, atol=1e-6)
+            assert s["vp_cov"][c].item() == pytest.approx(cov[list(idx), c].mean(), abs=1e-7)
+    only4 = p.sample(p.index("only4"))
+    assert not only4["vp_feat"][5:].any() and not only4["vp_cov"][5:].any()  # no box covers the 3x3 cells
+    assert only4["vp_cov"][1:5].gt(0).all()
+    bottle = p.sample(p.index("bottle"))  # box 2 misses cell 1: the mean of the other two, still covered
+    np.testing.assert_allclose(bottle["vp_feat"][1].numpy(), _proto(full, (0, 4), 1), rtol=0, atol=1e-6)
+    assert bottle["vp_cov"][1] > 0
     z = p.sample(-1)
     assert not z["vp_valid"] and not z["vp_feat"].any() and not z["vp_cov"].any()
 
 
-def test_coco_prototypes_one_per_category(fake_cs18, fake_vp_release):
+@pytest.mark.parametrize("tokens", ["none", "1x1", "2x2", "3x3"])
+def test_prototype_tokens_fill_their_grid(vp_release_with_holes, tokens):
+    """Through the prompt encoder: none / 1x1 give what the 1x1-only prototype of 2026-12-07 gave (bit-identical);
+    2x2 / 3x3 get one token per covered prototype cell with that cell's feature, never the 1x1 fallback, and a cell
+    no box covers is masked."""
+    from canvit.search.prompt import TOKEN_CELLS, PromptEncoder
+    from canvit.search.release import PrototypePrompts, VisualPrompts
+    root = vp_release_with_holes
+    full = np.load(root / "vp_features.npy")
+    p = PrototypePrompts(VisualPrompts(root), {"bottle": np.array([0, 2, 4]), "only4": np.array([4])})
+    torch.manual_seed(0)
+    enc = PromptEncoder(dim=32, tokens=tokens)
+    torch.nn.init.normal_(enc.cell_pos)
+    batch = [p.sample(0), p.sample(1)]
+    feat, cov = torch.stack([b["vp_feat"] for b in batch]), torch.stack([b["vp_cov"] for b in batch])
+    out = enc(visual=torch.tensor([True, True]), vp_feat=feat, vp_cov=cov)
+    # the 1x1-only prototype of 2026-12-07: cell 0 set, coverage [1, 0, ...]
+    old_feat = torch.zeros_like(feat)
+    old_feat[:, 0] = torch.stack([_proto_1x1_before(full, np.array(i)) for i in ([0, 2, 4], [4])])
+    old_cov = torch.zeros_like(cov)
+    old_cov[:, 0] = 1.0
+    old = enc(visual=torch.tensor([True, True]), vp_feat=old_feat, vp_cov=old_cov)
+    assert torch.equal(out.vec, old.vec) and torch.equal(out.raw, old.raw)
+    if tokens in ("none", "1x1"):
+        assert (out.tokens is None and old.tokens is None) or (torch.equal(out.tokens, old.tokens)
+                                                                and torch.equal(out.token_mask, old.token_mask))
+        return
+    sl = TOKEN_CELLS[tokens]
+    want = enc.visual(torch.nn.functional.normalize(feat[:, sl], dim=-1) * enc.in_scale) + enc.cell_pos[sl]
+    assert out.token_mask[0].all()  # bottle: every cell covered, each token its prototype cell
+    assert torch.allclose(out.tokens[0], want[0], atol=1e-6)
+    assert not torch.allclose(out.tokens[0, 0], out.vec[0] + enc.cell_pos[0])  # not the 1x1 fallback
+    if tokens == "2x2":  # only4 covers every 2x2 cell
+        assert out.token_mask[1].all() and torch.allclose(out.tokens[1], want[1], atol=1e-6)
+    else:  # only4 has no 3x3 cell (cov 0): the encoder's 1x1 fallback is its only token, an empty grid as designed
+        assert not (cov[1, sl] > 0).any() and out.token_mask[1].tolist() == [True] + [False] * 8
+        assert torch.allclose(out.tokens[1, 0], out.vec[1] + enc.cell_pos[0], atol=1e-6)
+
+
+def test_coco_prototypes_one_per_category_by_default(fake_cs18, fake_vp_release):
     from canvit.search.config import PromptConfig, SearchConfig
     from canvit.search.data import make_search_val_loader
 
     root, _ = fake_cs18
     full = np.load(fake_vp_release / "vp_features.npy")
     with pytest.raises(ValueError, match="visual-share"):
-        SearchConfig(prompt=PromptConfig(cue="prompt", visual_share=0.0, eval_visual_prototype=True))
+        SearchConfig(prompt=PromptConfig(cue="prompt", visual_share=0.0, eval_single_visual_cue=True))
     cfg = SearchConfig(data_root=root, release_dir=fake_vp_release, num_workers=0, eval_batch_size=64,
-                       prompt=PromptConfig(cue="prompt", eval_visual_prototype=True))
+                       prompt=PromptConfig(cue="prompt"))
     loader, _ = make_search_val_loader(cfg)
-    want = {"bottle": _proto(full, (0, 2, 4)), "bowl": _proto(full, (1,))}
+    want = {"bottle": (0, 2, 4), "bowl": (1,)}
     b = next(iter(loader))
     recs = loader.dataset.records
     assert len(recs) == len(b["text"]) and {r.text for r in recs} & set(want)
     for i, r in enumerate(recs):
         assert bool(b["vp_valid"][i]) == (r.text in want)
         if r.text in want:
-            np.testing.assert_allclose(b["vp_feat"][i, 0].numpy(), want[r.text], rtol=0, atol=1e-6)
+            for c in (0, 1, 7):
+                np.testing.assert_allclose(b["vp_feat"][i, c].numpy(), _proto(full, want[r.text], c), rtol=0,
+                                           atol=1e-6)
+    # the flag: one vp_test box per trial, as before 2026-12-08
+    single = SearchConfig(data_root=root, release_dir=fake_vp_release, num_workers=0, eval_batch_size=64,
+                          prompt=PromptConfig(cue="prompt", eval_single_visual_cue=True))
+    loader, _ = make_search_val_loader(single)
+    b = next(iter(loader))
+    for i, r in enumerate(loader.dataset.records):
+        assert r.vp_idx in {"bottle": {0, 2, 4}, "bowl": {1}}.get(r.text, {-1})
+        if r.vp_idx >= 0:
+            assert np.array_equal(b["vp_feat"][i].numpy(), full[r.vp_idx].astype(np.float32))
+
+
+def test_release_val_uses_the_prototype_by_default(fake_vp_release, tmp_path):
+    """Release val with visual prompts: a visual row's cue is its prompt's prototype (val pictures' groups left out),
+    a trial without a vp_idx stays text only; with the flag, val.parquet's fixed vp_idx as before 2026-12-08."""
+    import shutil
+
+    from canvit.search.config import PromptConfig, SearchConfig
+    from canvit.search.release import make_release_val_loader
+    root = tmp_path / "rel"
+    shutil.copytree(fake_vp_release, root)
+    full = np.load(root / "vp_features.npy")
+    b = pd.read_parquet(root / "vp_boxes.parquet")
+    b["image_group"] = [0, 10, 11, 12, 13]  # box 0 sits on val picture 0's group
+    b.to_parquet(root / "vp_boxes.parquet")
+    pd.DataFrame({"image_idx": [0, 1, 2], "image_group": [0, 1, 2], "prompt": ["P1", "P1", "P2"],
+                  "present": [True, False, True], "box_x": BOX[0], "box_y": BOX[1], "box_w": BOX[2],
+                  "box_h": BOX[3], "text": ["p one", "p one", "p two"], "class": ["c1", "c1", "c2"],
+                  "vp_idx": [2, 3, -1]}).to_parquet(root / "val.parquet")
+    pd.DataFrame({"class": ["c1", "c2"]}).to_parquet(root / "examples.parquet")
+    pd.DataFrame({"prompt": ["P1", "P1", "P1", "P2"], "vp_idx": [0, 2, 3, 4]}).to_parquet(root / "vp_candidates.parquet")
+    pd.DataFrame({"target_image_idx": [99], "prompt_image_group": [98]}).to_parquet(root / "vp_neardup.parquet")
+    kw = dict(dataset="release", release_dir=root, num_workers=0, eval_batch_size=8, scene_size=32)
+    for single in (False, True):
+        cfg = SearchConfig(**kw, prompt=PromptConfig(cue="prompt", visual_share=0.5, eval_single_visual_cue=single))
+        loader = make_release_val_loader(cfg)
+        batch = next(iter(loader))
+        by_img = {int(t.image_idx): i for i, t in enumerate(loader.sampler)}
+        assert batch["vp_valid"][by_img[2]].item() is False  # no vp_idx in val.parquet: text only
+        for img, vp_idx in ((0, 2), (1, 3)):
+            got = batch["vp_feat"][by_img[img]]
+            if single:
+                assert np.array_equal(got.numpy(), full[vp_idx].astype(np.float32))
+            else:  # P1's candidates without box 0 (on a val picture): boxes 2 and 3
+                for c in (0, 3, 9):
+                    np.testing.assert_allclose(got[c].numpy(), _proto(full, (2, 3), c), rtol=0, atol=1e-6)
 
 
 def test_val_prototype_boxes_skip_val_pictures_and_their_near_duplicates(tmp_path):
@@ -473,10 +597,10 @@ def test_val_prototype_boxes_skip_val_pictures_and_their_near_duplicates(tmp_pat
     assert {k: v.tolist() for k, v in got.items()} == {"P1": [3, 4, 5], "P2": [6]}
 
 
-def test_prototypes_refused_in_training(fake_vp_release):
+def test_single_visual_cue_refused_in_training(fake_vp_release):
     from canvit.search.config import PromptConfig, SearchConfig
     from canvit.search.release import make_release_loaders
     cfg = SearchConfig(dataset="release", release_dir=fake_vp_release,
-                       prompt=PromptConfig(cue="prompt", eval_visual_prototype=True))
+                       prompt=PromptConfig(cue="prompt", eval_single_visual_cue=True))
     with pytest.raises(ValueError, match="evaluation"):
         make_release_loaders(cfg)

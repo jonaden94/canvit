@@ -155,12 +155,16 @@ class PromptConfig:
     raw prompt vector (needs the pretraining scene head, kept for it). A checkpoint trained without it (a frozen
     backbone, e.g. exp48-frozen) gets it from ``--cfg.model-repo`` at evaluation, only if its CanViT weights equal
     that source's. Adds ``found_cos*``, ``presence_auc_cos`` / ``presence_auc`` and the rule ``greedy_cos``."""
-    eval_visual_prototype: bool = False
-    """Evaluation only (needs a visual share > 0): every visual row's prompt is a class prototype instead of one
-    other instance: the mean of the L2-normalised 1x1 cells of all the class's boxes, L2-normalised again; only the
-    1x1 cell is set (``release.PrototypePrompts``). COCO-Search18: all ``vp_test`` boxes of the category. Release
-    val: all ``vp_candidates`` boxes of the trial's prompt that are not on a val picture or a near-duplicate of
-    one. With ``eval_cosine_baseline`` = the training-free baseline (average picture cue)."""
+    eval_single_visual_cue: bool = False
+    """Evaluation only (needs visual prompts: a visual share > 0, or ``--cfg.visual-prompts``). Default (since
+    2026-12-08, Jonathan): a visual row's prompt is its class's average picture cue (``release.PrototypePrompts``):
+    per cell (1x1, 2x2, 3x3) the mean of the L2-normalised cell over the class's boxes, L2-normalised again.
+    Release val: all ``vp_candidates`` boxes of the trial's prompt that are not on a val picture or a near-duplicate
+    of one; COCO-Search18: all ``vp_test`` boxes of the category. This flag: one other instance's picture per trial
+    instead (release val: ``val.parquet``'s fixed ``vp_idx``; COCO-Search18: ``release.coco_test_prompts``), the only
+    val cue before 2026-12-08, so val numbers of runs from before then are single-cue. With
+    ``eval_cosine_baseline``: the default = the training-free baseline (average picture cue), this flag = the
+    training-free baseline (picture cue)."""
 
 
 @dataclass
@@ -327,9 +331,9 @@ class SearchConfig:
         if "greedy_cos" in self.eval_policies and not (prompt and self.prompt.eval_cosine_baseline):
             raise ValueError("--cfg.eval-policies greedy_cos follows the zero-shot cosine map: it needs "
                              "--cfg.prompt.cue prompt and --cfg.prompt.eval-cosine-baseline")
-        if self.prompt.eval_visual_prototype and not (prompt and self.prompt.visual_share > 0):
-            raise ValueError("--cfg.prompt.eval-visual-prototype replaces the visual prompts: it needs "
-                             "--cfg.prompt.cue prompt and --cfg.prompt.visual-share > 0")
+        if self.prompt.eval_single_visual_cue and not (self.prompt.visual_share > 0 if prompt else self.visual_prompts):
+            raise ValueError("--cfg.prompt.eval-single-visual-cue chooses the visual prompts: it needs them "
+                             "(--cfg.prompt.cue prompt with --cfg.prompt.visual-share > 0, or --cfg.visual-prompts)")
 
 
 # FoAViS's entropy target was 3.5 nats on a 64x64 policy grid. The same spatial spread on

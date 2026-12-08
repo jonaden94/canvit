@@ -190,31 +190,42 @@ class VisualPrompts:
 
 
 class PrototypePrompts:
-    """Evaluation only (``--cfg.prompt.eval-visual-prototype``, the "training-free baseline (average picture cue)",
-    row 11, 2026-12-07): one visual prompt per key (a prompt or a COCO-Search18 category) = the mean of the
-    L2-normalised 1x1 cells of the key's boxes, L2-normalised again. ``sample`` as ``VisualPrompts.sample``, but its
-    index is the key's row in ``keys``; only the 1x1 cell is set (coverage 1), the 2x2 / 3x3 cells are empty."""
+    """The average picture cue (the default visual prompt of release val and the zero-shot COCO-Search18 test since
+    2026-12-08; one other instance's picture only with ``--cfg.prompt.eval-single-visual-cue``): one visual prompt per
+    key (a prompt or a COCO-Search18 category). Each of the 14 cells (1x1, 2x2, 3x3) = the mean of the key's boxes'
+    L2-normalised cell, L2-normalised again; a box that does not cover a cell has zeros there and adds nothing, a
+    cell no box covers stays empty (zeros, coverage 0). Coverage: the 1x1 cell 1 (as before 2026-12-08, so the 1x1
+    prompt is bit-identical to the "training-free baseline (average picture cue)" of row 11), the other cells the
+    boxes' mean coverage. ``sample`` as ``VisualPrompts.sample``, but its index is the key's row in ``keys``."""
 
     def __init__(self, vps: VisualPrompts, boxes: dict[str, np.ndarray]):
         f = vps.features
         _, self.n_cells, self.dim = f.shape
         self.keys = sorted(boxes)
         self.n_boxes = np.array([len(boxes[k]) for k in self.keys])
-        rows = []
+        norm = torch.nn.functional.normalize
+        feats, covs = [], []
         for k in self.keys:
-            x = torch.from_numpy(np.asarray(f[np.sort(boxes[k]), 0], dtype=np.float32))
-            rows.append(torch.nn.functional.normalize(torch.nn.functional.normalize(x, dim=-1).mean(0), dim=0))
-        self.proto = torch.stack(rows)
+            idx = np.sort(boxes[k])
+            x = torch.from_numpy(np.asarray(f[idx], dtype=np.float32))  # [n, 14, dim]
+            one = norm(norm(x[:, 0], dim=-1).mean(0), dim=0)  # the 1x1 cell exactly as before 2026-12-08
+            rest = norm(norm(x[:, 1:], dim=-1).mean(0), dim=-1)  # [13, dim]; a cell no box covers stays 0
+            cov = torch.from_numpy(vps.coverage[idx, 1:].mean(0))
+            cov[~rest.any(dim=-1)] = 0.0
+            feats.append(torch.cat([one[None], rest]))
+            covs.append(torch.cat([torch.ones(1), cov]))
+        self.proto = torch.stack(feats)  # [n_keys, 14, dim]
+        self.cov = torch.stack(covs)  # [n_keys, 14]
         self._row = {k: i for i, k in enumerate(self.keys)}
 
     def index(self, key: str) -> int:
         return self._row.get(key, -1)
 
     def sample(self, i: int) -> dict:
-        feat, cov = torch.zeros(self.n_cells, self.dim), torch.zeros(self.n_cells)
-        if i >= 0:
-            feat[0], cov[0] = self.proto[i], 1.0
-        return {"vp_feat": feat, "vp_cov": cov, "vp_valid": torch.tensor(i >= 0)}
+        if i < 0:
+            return {"vp_feat": torch.zeros(self.n_cells, self.dim), "vp_cov": torch.zeros(self.n_cells),
+                    "vp_valid": torch.tensor(False)}
+        return {"vp_feat": self.proto[i].clone(), "vp_cov": self.cov[i].clone(), "vp_valid": torch.tensor(True)}
 
 
 def log_prototypes(p: PrototypePrompts) -> None:
@@ -471,8 +482,7 @@ def make_release_val_loader(cfg: SearchConfig, pictures: ReleasePictures | None 
     pictures = pictures if pictures is not None else ReleasePictures(cfg.release_dir)
     vp = vp if vp is not None else _visual_prompts(cfg)
     proto = None
-    if cfg.prompt.eval_visual_prototype:  # SearchConfig refuses it without a visual share, so vp is set
-        assert vp is not None
+    if vp is not None and not cfg.prompt.eval_single_visual_cue:  # the average picture cue (default, 2026-12-08)
         vp = proto = PrototypePrompts(vp, val_prototype_boxes(cfg.release_dir))
         log_prototypes(proto)
     ds = ReleaseDataset(pictures, scene_size=cfg.scene_size, aug=None, visual_prompts=vp)
@@ -484,8 +494,8 @@ def make_release_loaders(cfg: SearchConfig, *, world_size: int = 1, rank: int = 
                          start_step: int = 0) -> tuple[DataLoader, DataLoader]:
     """(train, val). Train is endless and starts at step ``start_step`` of this (seed, world_size,
     batch_size) stream."""
-    if cfg.prompt.eval_visual_prototype:
-        raise ValueError("--cfg.prompt.eval-visual-prototype is for evaluation (harness.evaluate) only")
+    if cfg.prompt.eval_single_visual_cue:
+        raise ValueError("--cfg.prompt.eval-single-visual-cue is for evaluation (harness.evaluate) only")
     meta = release_meta(cfg.release_dir)
     log.info("search release %s (%s), seed %d, rank %d/%d, start step %d", meta["name"], cfg.release_dir,
              cfg.seed, rank, world_size, start_step)
