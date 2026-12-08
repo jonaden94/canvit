@@ -712,7 +712,8 @@ def test_cs18_val_keys_policy_only_and_switch(tmp_path):
     for ty in ("text", "visual"):
         assert f"cs18/{ty}/found_cell_mean_policy" in cs and f"cs18/{ty}/found_t2_policy" in cs
     assert "cs18/found_cell_mean_policy" in cs and not any("random" in k for k in cs)  # learned policy only
-    assert cs["cs18/found_cell_mean_policy"] != out["found_cell_mean_policy"]  # other trials
+    assert cs["cs18/text/loss_t0_policy"] != out["text/loss_t0_policy"]  # other trials (a continuous value: the
+    # tiny random model's found rates can be 0 on both sets)
     row = json.loads((tmp_path / "on" / "eval.jsonl").read_text())
     row_off = json.loads((tmp_path / "off" / "eval.jsonl").read_text())
     assert {k: v for k, v in row.items() if not k.startswith("cs18/")} == row_off
