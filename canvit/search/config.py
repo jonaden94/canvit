@@ -142,12 +142,15 @@ class PromptConfig:
     cosine_map: bool = False
     """The zero-shot cosine map inside the model (row 15 plan B, Jonathan 2026-12-08): c = cos(DINOv3 features the
     pretraining scene head predicts from the CURRENT canvas, the prompt's raw vector) [B, G, G]. Heatmap logits =
-    head + w_h * c; presence logit = head + w_p * max(c) + b_p; the policy reads c as one more input channel (its
+    head + w_h * c; presence logit = head + w_p * max(c) + b_p (one (w_h, w_p, b_p) per prompt type); the policy reads c as one more input channel (its
     group gate starts at 0). The head's output conv and presence Linear start at zero, so step 0 = the training-free
     baseline's map. Keeps the scene head (trainable; ``scene_optim_group``). FiLM heads (unet / linear) only."""
-    cosine_init: tuple[float, float, float] = (1.0, 1.0, 0.0)
-    """(w_h, w_p, b_p) at init with ``cosine_map``: the temperature that fits the training heatmaps with the map alone,
-    and the logistic fit of presence on max(c), both measured on TRAINING trials (row 15 record)."""
+    cosine_init: tuple[float, float, float, float, float, float] = (17.9, 12.47, -2.65, 12.96, 7.66, -4.42)
+    """(w_h, w_p, b_p) for text cues, then for picture cues, at init with ``cosine_map`` (one learned set per prompt
+    type: the two cue types give cosines on different scales, mean max(c) 0.23 text vs 0.56 picture). Defaults: the
+    temperature that fits the training heatmaps with the map alone, and the logistic fit of presence on max(c), per
+    type, measured on basic-v5 TRAINING trials with frozen exp38 step-442368 (row 15 record,
+    ``canvit_claude/canvit/search/zeroshot_improve/cosine_init_fit.json``)."""
     scene_optim_group: Literal["head", "backbone"] = "head"
     """The optimizer group of the kept scene head (norm + proj; its standardizer is a buffer): 'head' = the heads'
     LR (as before), 'backbone' = the backbone's (it is pretrained, and the cosine map's zero-shot quality rests on

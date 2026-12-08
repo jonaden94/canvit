@@ -770,7 +770,8 @@ def test_cosine_map_starts_as_the_zero_shot_map_and_trains():
     trains and validates (deploy rollout with the map) with finite losses; the scene head joins the backbone group
     and (w_h, w_p, b_p) the heads' when asked."""
     from canvit.core.policy.features import TASK_MAP
-    cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0), scene_optim_group="backbone",
+    cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0, 5.0, 2.0, -0.5),
+               scene_optim_group="backbone",
                eval_cosine_baseline=True)
     task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
     model, head = task.build_model(torch.device("cpu"))
@@ -784,8 +785,11 @@ def test_cosine_map_starts_as_the_zero_shot_map_and_trains():
     x = torch.randn(6, G, G, model.canvit.canvas_dim)
     heat, pres = model.search_head(x, cue)
     c = model.cosine_map(x, cue)
-    assert torch.allclose(heat, 7.0 * c, atol=1e-6)
-    assert torch.allclose(pres, 3.0 * c.flatten(1).amax(-1) - 1.0, atol=1e-6)
+    v = cue.visual
+    assert v.any() and (~v).any()  # both prompt types in the batch, each with its own (w_h, w_p, b_p)
+    wh, wp, bp = (torch.where(v, torch.tensor(a), torch.tensor(b)) for a, b in ((5.0, 7.0), (2.0, 3.0), (-0.5, -1.0)))
+    assert torch.allclose(heat, wh[:, None, None] * c, atol=1e-6)
+    assert torch.allclose(pres, wp * c.flatten(1).amax(-1) + bp, atol=1e-6)
     scene = model.scene["std"].destandardize(model.predict_scene(x).float())
     assert torch.allclose(c.flatten(1), torch.nn.functional.cosine_similarity(scene, cue.raw[:, None], dim=-1))
     pg = task.trainable_param_groups(model=model, head=head, joint=joint, spec=task.default_spec())
@@ -795,7 +799,7 @@ def test_cosine_map_starts_as_the_zero_shot_map_and_trains():
     task2 = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
     last = _run(task2, n_steps=3)
     assert torch.isfinite(torch.tensor(last["total_loss"]))
-    assert not torch.equal(task2.built.cos_w.detach(), torch.tensor([7.0, 3.0, -1.0]))  # (w_h, w_p, b_p) learn
+    assert not torch.equal(task2.built.cos_w.detach(), torch.tensor([[7.0, 3.0, -1.0], [5.0, 2.0, -0.5]]))  # learn
 
 
 def test_cosine_map_refusals():
