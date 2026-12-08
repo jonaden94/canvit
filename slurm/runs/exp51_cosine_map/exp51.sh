@@ -10,12 +10,15 @@
 # Smoke 17851182 (A100 3g.40gb slice of an 80 GB card, f628dfe): step 0 heatmap argmax = cosine argmax on every key;
 # 1.15 s/step on the slice; release val ~14 min on the slice, CS18 pass ~55 s.
 # Record: canvit_claude/canvit/search/zeroshot_improve/README.md (plan B, smoke, result).
-# Submit: SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
+# Arms: ARM=cosmap (default; run exp51-cosmap-v5-s<seed>) | cosmap-distill (row 15 C1: + the distill loss, DINOv3 patch
+#   features of the scene from the canvas, weight 1; reason in the record)
+# Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
 SEED="${SEED:?SEED}"
+ARM="${ARM:-cosmap}"
 RUN_GROUP=jon_exp51_cosine_map
-RUN_NAME=exp51-cosmap-v5-s$SEED
+RUN_NAME=exp51-$ARM-v5-s$SEED
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -44,6 +47,11 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
  --opts.n-steps $STEPS_PER_JOB --opts.resume True --opts.amp-dtype bfloat16
  --cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5"
 ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.prompt.eval-cosine-baseline"
+case $ARM in
+  cosmap) ;;
+  cosmap-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0" ;;
+  *) echo "unknown ARM $ARM"; exit 1 ;;
+esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
 HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-data /mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/online_eval/cs18_fitscore_tp_100x5_s0.pt}"
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
