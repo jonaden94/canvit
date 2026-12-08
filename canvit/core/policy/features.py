@@ -20,8 +20,12 @@ INTRINSIC_GROUPS = ("cos_prev", "cos_init", "ln_feat", "feat_delta")  # no probe
 
 POLICY_GRID = 32  # the scorer's working resolution; larger canvases are pooled to it
 
-_SCALAR_GROUPS = {"ent", "ent_delta", "cos_prev", "cos_init", "efcopy"}
+_SCALAR_GROUPS = {"ent", "ent_delta", "cos_prev", "cos_init", "efcopy", "task_map"}
 EFCOPY = "efcopy"
+TASK_MAP = "task_map"
+"""A map the TASK hands the policy per glimpse (visual search's cosine map, ``--cfg.prompt.cosine-map``): one channel
+[B, G, G] from ``RolloutCtx.task_map``. Like the efference copy, the StateEncoder never builds it; the PolicySelector
+appends it (before the efference copy)."""
 """The efference copy: where the policy looks NOW (a Gaussian bump at the current fixation centre on the
 policy grid). Not a canvas statistic, so the StateEncoder never builds it; the PolicySelector appends it
 last (``JointPolicyConfig.efference_copy``)."""

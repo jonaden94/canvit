@@ -54,9 +54,11 @@ class _TinyPromptTask(SearchRunTask):
     def _build_prompt_model(self, device, prior_model_config):
         torch.manual_seed(0)
         p = self.cfg.prompt
-        keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline
+        keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline or p.cosine_map
         kw = {"adaln": p.adaln, "tokens": p.tokens, "condition_heads": p.condition_heads,
               "scene_grid": G if keep_scene else None, "teacher_dim": TEACHER_DIM}
+        if p.cosine_map:
+            kw["cosine_map"] = list(p.cosine_init)
         model = CanViTForVisualSearch(backbone_name="vits16", model_config=self.backbone_config, n_classes=None,
                                       prompt_kw=kw, **self._head_kw())
         if keep_scene:
@@ -760,3 +762,44 @@ def test_cs18_val_reads_the_real_coco_loader(fake_cs18, fake_vp_release):  # noq
     out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
                         step=0, joint=joint)
     assert "cs18/text/found_mean_policy" in out and "cs18/visual/found_mean_policy" in out
+
+
+def test_cosine_map_starts_as_the_zero_shot_map_and_trains():
+    """--cfg.prompt.cosine-map: at init the heatmap logits are exactly w_h * c and the presence logit w_p * max(c) +
+    b_p (c = the training-free baseline's cosine map); the policy reads c as a gated channel starting at 0; the run
+    trains and validates (deploy rollout with the map) with finite losses; the scene head joins the backbone group
+    and (w_h, w_p, b_p) the heads' when asked."""
+    from canvit.core.policy.features import TASK_MAP
+    cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0), scene_optim_group="backbone",
+               eval_cosine_baseline=True)
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    groups = joint.scorer.frontend.groups
+    assert groups[-1] == TASK_MAP and float(joint.scorer.frontend.gate[-1]) == 0.0
+    assert joint.policy_selector.task_map
+    b = _batch(6, seed=3)
+    cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+    x = torch.randn(6, G, G, model.canvit.canvas_dim)
+    heat, pres = model.search_head(x, cue)
+    c = model.cosine_map(x, cue)
+    assert torch.allclose(heat, 7.0 * c, atol=1e-6)
+    assert torch.allclose(pres, 3.0 * c.flatten(1).amax(-1) - 1.0, atol=1e-6)
+    scene = model.scene["std"].destandardize(model.predict_scene(x).float())
+    assert torch.allclose(c.flatten(1), torch.nn.functional.cosine_similarity(scene, cue.raw[:, None], dim=-1))
+    pg = task.trainable_param_groups(model=model, head=head, joint=joint, spec=task.default_spec())
+    ids = {k: {id(q) for q in v} for k, v in pg.items()}
+    assert all(id(q) in ids["backbone"] for q in model.scene.parameters())
+    assert id(model.cos_w) in ids["head"]
+    task2 = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    last = _run(task2, n_steps=3)
+    assert torch.isfinite(torch.tensor(last["total_loss"]))
+    assert not torch.equal(task2.built.cos_w.detach(), torch.tensor([7.0, 3.0, -1.0]))  # (w_h, w_p, b_p) learn
+
+
+def test_cosine_map_refusals():
+    with pytest.raises(ValueError, match="cue prompt"):
+        SearchConfig(prompt=PromptConfig(cosine_map=True))
+    with pytest.raises(ValueError, match="xattn"):
+        replace(_cfg(cosine_map=True), head="xattn")

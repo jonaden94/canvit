@@ -65,7 +65,8 @@ class BoundSearchTask:
     ``policy_cond`` (a policy is trained), ``reward_mask`` (``condition='both'``: only the
     target-present trials carry a policy reward, Haoze's ``valid_mask``), ``saccade_beta``
     (a beta-conditioned saccade cost: each trial's beta [B], already inside ``policy_cond``) and
-    ``rollout_length`` (prompt-cued search: this step's training glimpse count, set by ``SearchRunTask.bind``).
+    ``rollout_length`` (prompt-cued search: this step's training glimpse count, set by ``SearchRunTask.bind``) and
+    ``policy_map`` (``--cfg.prompt.cosine-map``: state -> the cosine map, the policy's map channel).
 
     Losses (Haoze's, with ``condition='both'``): the heatmap KL averaged over the
     target-present trials only, plus ``presence_weight`` x the presence loss over all trials."""
@@ -386,9 +387,11 @@ class SearchRunTask:
         if not (p.adaln or p.tokens != "none" or p.condition_heads):
             raise ValueError("prompt-cued search needs at least one of: --cfg.prompt.adaln, prompt tokens, "
                              "--cfg.prompt.condition-heads (otherwise the heatmap never sees the prompt)")
-        keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline
+        keep_scene = p.distill_weight > 0 or p.eval_cosine_baseline or p.cosine_map
         prompt_kw = {"adaln": p.adaln, "tokens": p.tokens,
                      "condition_heads": p.condition_heads, "scene_grid": c.scene_size // 16 if keep_scene else None}
+        if p.cosine_map:  # absent otherwise: model_config as before
+            prompt_kw["cosine_map"] = list(p.cosine_init)
         return CanViTForVisualSearch.from_pretrained_backbone(
             c.model_repo, n_classes=None, prompt_kw=prompt_kw, **self._head_kw()).to(device)
 
@@ -475,6 +478,7 @@ class SearchRunTask:
             canvas_grid=canvas_grid, min_viewpoint_scale=0.05, foveated_scale=c.foveated_scale,
             generator=generator, encode_model=model, scorer_input_norm="none",
             film_cond_dim=c.cond_dim if conditioned else None,
+            task_map=self._prompt_mode and c.prompt.cosine_map,
         )
         if c.supervise == "last" and jp.reward.kind in ("fractional", "difference"):
             raise ValueError(
@@ -549,8 +553,14 @@ class SearchRunTask:
                 for name in ("prompt", "head_cond", "scene"):
                     m = getattr(model, name, None)
                     if m is not None:
-                        group = "backbone" if name == "prompt" and p.optim_group == "backbone" else "head"
+                        group = "backbone" if ((name == "prompt" and p.optim_group == "backbone")
+                                               or (name == "scene" and p.scene_optim_group == "backbone")) else "head"
+                        if group not in groups:
+                            raise ValueError(f"--cfg.prompt: the {name} modules in the {group} group, but that "
+                                             "group does not train (--spec.train-backbone)")
                         groups[group] += [q for q in m.parameters() if q.requires_grad]
+                if getattr(model, "cos_w", None) is not None:  # cosine_map's (w_h, w_p, b_p)
+                    groups["head"].append(model.cos_w)
         if spec.train_policy:
             assert joint is not None
             groups["policy"] = joint.policy_parameters()  # actor (+ SAC critics)
@@ -588,9 +598,21 @@ class SearchRunTask:
             scene_target=self._scene_target(batch, device, core), grad_touch=self._grad_touch(core))
         if self._prompt_mode:  # engine hook: this step's training length (validation keeps n_timesteps)
             bound.rollout_length = self._train_length(self._train_step)
+        if jp is not None and self._prompt_mode and self.cfg.prompt.cosine_map:  # the policy's map channel
+            bound.policy_map = self._map_fn(core, bound.cue)
         self._train_step += 1
         self._bound = bound  # this step's targets, for viz_frame
         return bound
+
+    def _map_fn(self, model, cue_fn: Callable[[], Any]) -> Callable[[RecurrentState], Tensor]:
+        """state -> [B, G, G] cosine map (``cosine_map``) for the policy's map channel (``RolloutCtx.task_map``);
+        no graph: the selector reads it detached."""
+        cg = self.canvas_grid(model)
+
+        def fn(state: RecurrentState) -> Tensor:
+            with torch.no_grad():
+                return model.cosine_map(_canvas_hidden(model, state, cg).float(), cue_fn())
+        return fn
 
     def _train_length(self, step: int) -> int:
         """Prompt-cued search's training glimpse count at ``step`` (owner 2026-11-26): ``prompt.train_timesteps``,
@@ -709,7 +731,10 @@ class SearchRunTask:
             with torch.no_grad():
                 cond = self._policy_cond(model, targets[idx], None if beta is None else beta[idx])
                 # the selector's own input (with the efference copy at ``centres`` = the fixation just taken)
-                feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx])
+                tmap = (model.cosine_map(_canvas_hidden(model, st, self.canvas_grid(model)).float(), targets[idx])
+                        if self._prompt_mode and self.cfg.prompt.cosine_map else None)
+                feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx],
+                                                           tmap)
                 scores = joint.scorer(feats, cond=cond)
         finally:
             enc.prev = prev
@@ -862,7 +887,9 @@ class SearchRunTask:
         if joint is not None:
             deploy_rollout_viewpoints(joint=joint, advance=advance, t0_type=ViewpointType.FULL,
                                       batch_size=B, device=images.device, n=T,
-                                      cond=lambda: self._policy_cond(model, targets))
+                                      cond=lambda: self._policy_cond(model, targets),
+                                      task_map=(self._map_fn(model, lambda: targets)
+                                                if self._prompt_mode and self.cfg.prompt.cosine_map else None))
         else:
             assert choose is not None
             sel = self._random_selector()

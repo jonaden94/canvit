@@ -139,6 +139,19 @@ class PromptConfig:
     distill_weight: float = 0.0
     """Weight of the distillation loss (DINOv3 scene features from the canvas, as in pretraining) next to the
     search loss. 0 = off: no teacher is built or called."""
+    cosine_map: bool = False
+    """The zero-shot cosine map inside the model (row 15 plan B, Jonathan 2026-12-08): c = cos(DINOv3 features the
+    pretraining scene head predicts from the CURRENT canvas, the prompt's raw vector) [B, G, G]. Heatmap logits =
+    head + w_h * c; presence logit = head + w_p * max(c) + b_p; the policy reads c as one more input channel (its
+    group gate starts at 0). The head's output conv and presence Linear start at zero, so step 0 = the training-free
+    baseline's map. Keeps the scene head (trainable; ``scene_optim_group``). FiLM heads (unet / linear) only."""
+    cosine_init: tuple[float, float, float] = (1.0, 1.0, 0.0)
+    """(w_h, w_p, b_p) at init with ``cosine_map``: the temperature that fits the training heatmaps with the map alone,
+    and the logistic fit of presence on max(c), both measured on TRAINING trials (row 15 record)."""
+    scene_optim_group: Literal["head", "backbone"] = "head"
+    """The optimizer group of the kept scene head (norm + proj; its standardizer is a buffer): 'head' = the heads'
+    LR (as before), 'backbone' = the backbone's (it is pretrained, and the cosine map's zero-shot quality rests on
+    it)."""
     best_prompt_type: Literal["mean", "text", "visual"] = "mean"
     """Which prompt type's mean found rate selects the best checkpoint (open for the owner)."""
     v100_math_sdpa: bool = False
@@ -336,6 +349,10 @@ class SearchConfig:
             raise ValueError(f"--cfg.prompt.train-timesteps {t} must be >= 1")
         if self.eval_policies is None:
             self.eval_policies = ("policy",) if prompt else ("random", "greedy", "policy")
+        if self.prompt.cosine_map and not prompt:
+            raise ValueError("--cfg.prompt.cosine-map needs --cfg.prompt.cue prompt (the prompt's raw vector)")
+        if self.prompt.cosine_map and self.head == "xattn":
+            raise ValueError("--cfg.prompt.cosine-map adds to the FiLM head's logits (unet / linear), not xattn")
         if "greedy_cos" in self.eval_policies and not (prompt and self.prompt.eval_cosine_baseline):
             raise ValueError("--cfg.eval-policies greedy_cos follows the zero-shot cosine map: it needs "
                              "--cfg.prompt.cue prompt and --cfg.prompt.eval-cosine-baseline")

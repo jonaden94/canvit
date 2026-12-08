@@ -361,6 +361,9 @@ def run_rollout(
         cond_fn = getattr(task, "policy_cond", None)
         if cond_fn is not None:
             ctx.cond = cond_fn
+        map_fn = getattr(task, "policy_map", None)  # a scorer reading the task's map (visual search's cosine map)
+        if map_fn is not None:
+            ctx.task_map = map_fn
 
         # Pre-glimpse capture (initial scene/canvas panels), branch 0 only.
         if viz is not None and branch_idx == 0:

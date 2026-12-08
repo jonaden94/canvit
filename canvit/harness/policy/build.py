@@ -34,7 +34,7 @@ from canvit.core.policy import (
     candidate_viewpoints,
     fixation_candidates,
 )
-from canvit.core.policy.features import EFCOPY
+from canvit.core.policy.features import EFCOPY, TASK_MAP
 from canvit.harness.config import FoveatedScaleConfig, JointPolicyConfig
 from canvit.harness.policy.joint import BETA_FEATURES, JointPolicy, SaccadeCost, TwinCritic
 from canvit.harness.policy.rl import PG, SAC, VPG, Objective, QReg, resolve_reward
@@ -56,6 +56,7 @@ def build_policy(
     encode_model: Any | None = None,
     scorer_input_norm: str = "batch",
     film_cond_dim: int | None = None,
+    task_map: bool = False,
 ) -> JointPolicy:
     """Assemble a :class:`JointPolicy` for any task. ``encode_model`` defaults to
     ``SimpleNamespace(canvit=canvit)`` (the distill case); pass the task wrapper
@@ -65,7 +66,9 @@ def build_policy(
     ``scorer_input_norm`` and ``film_cond_dim`` are set by the TASK, not by the user: the
     scorer's input BatchNorm (``'none'`` drops it; it only equalises the handcrafted
     feature groups) and the width of the target embedding the scorer is FiLM-conditioned
-    on (visual search). The defaults reproduce every existing task's scorer exactly."""
+    on (visual search). ``task_map``: the scorer also reads one map the task hands per glimpse (visual search's
+    cosine map; ``RolloutCtx.task_map``), its group gate starting at 0 so the policy starts as without it. The
+    defaults reproduce every existing task's scorer exactly."""
     if encode_model is None:
         encode_model = SimpleNamespace(canvit=canvit)
 
@@ -176,6 +179,8 @@ def build_policy(
     if n_tok:
         if rl.efference_copy:
             raise ValueError("efference_copy is not implemented for policy tokens")
+        if task_map:
+            raise ValueError("a task map input (task_map) is not implemented for policy tokens")
         if saccade_cost.active:
             raise ValueError("saccade_cost is not implemented for policy tokens")
         if isinstance(obj, VPG):
@@ -275,8 +280,12 @@ def build_policy(
     if rl.efference_copy and isinstance(obj, SAC):
         raise ValueError("efference_copy with objective='sac': the critics read the state encoder's "
                          "features, which do not carry it")
-    # the efference copy is the scorer's LAST group; the state encoder never builds it (the selector does)
-    scorer_groups = (*feature_groups, EFCOPY) if rl.efference_copy else tuple(feature_groups)
+    if task_map and isinstance(obj, SAC):
+        raise ValueError("task_map with objective='sac': the critics read the state encoder's features, which do "
+                         "not carry it")
+    # the task map and then the efference copy are the scorer's LAST groups; the state encoder never builds them (the
+    # selector appends them)
+    scorer_groups = (*feature_groups, *((TASK_MAP,) if task_map else ()), *((EFCOPY,) if rl.efference_copy else ()))
     scorer = ViewpointScorer(
         canvas_dim=canvit.cfg.canvas_dim, width=rl.width, n_scale=n_scale, scales=scales,
         centers_per_axis=rl.centers_per_axis, block_layers=rl.block_layers, groups=scorer_groups,
@@ -287,6 +296,9 @@ def build_policy(
     if isinstance(obj, VPG) and obj.value_bias_init is not None:
         assert scorer.vhead is not None
         torch.nn.init.constant_(scorer.vhead[-1].bias, obj.value_bias_init)
+    if task_map:  # the map's group starts switched off: the policy starts as without it
+        with torch.no_grad():
+            scorer.frontend.gate[scorer_groups.index(TASK_MAP)] = 0.0
     scorer.train()
 
     encoder = StateEncoder(encode_model, canvas_grid=canvas_grid, feature_groups=feature_groups)
@@ -299,7 +311,7 @@ def build_policy(
         mode="argmax" if isinstance(obj, QReg) else "sample",  # PG and VPG are both on-policy
         prime_on_policy=rl.prime_on_policy if isinstance(obj, QReg) else 1.0,
         feats_detached=rl.feats_detached, select_bn_eval=rl.select_bn_eval, generator=generator,
-        efference_copy=rl.efference_copy,
+        efference_copy=rl.efference_copy, task_map=task_map,
     )
 
     jp = JointPolicy(

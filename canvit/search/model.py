@@ -66,6 +66,16 @@ class CanViTForVisualSearch(nn.Module):
             self.scene: nn.ModuleDict | None = None
             if self.prompt_kw.get("scene_grid") is not None:
                 self.scene = self._scene_modules(self.prompt_kw["teacher_dim"], self.prompt_kw["scene_grid"])
+            self.register_parameter("cos_w", None)
+            if self.prompt_kw.get("cosine_map") is not None:  # (w_h, w_p, b_p): SearchConfig.prompt.cosine_map
+                if self.scene is None or not isinstance(self.head, SearchHead):
+                    raise ValueError("cosine_map needs the scene head (scene_grid) and the FiLM head")
+                self.cos_w = nn.Parameter(torch.tensor([float(v) for v in self.prompt_kw["cosine_map"]]))
+                nn.init.zeros_(self.head.out.weight)  # the learned part starts at 0: step 0 = the map alone
+                nn.init.zeros_(self.head.out.bias)
+                if self.head.presence is not None:
+                    nn.init.zeros_(self.head.presence.weight)
+                    nn.init.zeros_(self.head.presence.bias)
 
     def _scene_modules(self, teacher_dim: int, grid: int) -> nn.ModuleDict:
         from canvit.core.standardizers import PatchStandardizer
@@ -121,7 +131,21 @@ class CanViTForVisualSearch(nn.Module):
             cond = self.head_cond(cue.vec)
         else:
             cond = cue.vec.new_zeros(cue.vec.shape[0], self.head_kw.get("cond_dim", 64))
-        return self.head(x, None, cond=cond)
+        heat, pres = self.head(x, None, cond=cond)
+        if self.cos_w is not None:  # cosine_map: the learned part adds to the zero-shot map
+            c = self.cosine_map(x, cue)
+            heat = heat + self.cos_w[0] * c
+            if pres is not None:
+                pres = pres + self.cos_w[1] * c.flatten(1).amax(-1) + self.cos_w[2]
+        return heat, pres
+
+    def cosine_map(self, x, cue):
+        """[B, G, G] cosine of the DINOv3 features predicted from canvas tokens ``x`` [B, G, G, D] (the scene head,
+        destandardized) and the prompt's raw L2-normalised vector: the training-free baseline's map."""
+        b, g = x.shape[0], x.shape[1]
+        scene = self.scene["std"].destandardize(self.predict_scene(x).float())  # type: ignore[index]
+        assert scene.shape[1] == g * g, f"scene grid {scene.shape[1]} != canvas {g}x{g}"
+        return torch.nn.functional.cosine_similarity(scene, cue.raw[:, None].float(), dim=-1).view(b, g, g)
 
     def predict_scene(self, x):
         """Standardized DINOv3 patch features predicted from canvas tokens ``x`` [B, G, G, D] -> [B, G*G, T]."""

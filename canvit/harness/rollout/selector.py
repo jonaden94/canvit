@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from canvit.core import RecurrentState
@@ -31,6 +32,9 @@ class RolloutCtx:
     policy's target embedding [B, cond_dim], recomputed on every call so no graph is
     reused across a backward. Set by the caller after ``start_rollout``; None (every
     existing task) leaves the scorer call exactly as it was."""
+    task_map: Callable[[RecurrentState], Tensor] | None = None
+    """The task's map for a scorer with the ``task_map`` group (``PolicySelector.task_map``): state -> [B, G, G]
+    (visual search's cosine map). Set by the caller after ``start_rollout``, like ``cond``."""
 
 
 class Selector(Protocol):
@@ -93,6 +97,9 @@ class PolicySelector:
     """Append the efference copy (where the policy looks now: a Gaussian bump at the current fixation,
     ``core.policy.features.efference_copy_map``) as the scorer's LAST input channel. Off (default):
     byte-identical to before, no extra state."""
+    task_map: bool = False
+    """Append the task's map (``RolloutCtx.task_map``, detached: the policy gradient stays out of the model) as an
+    input channel, before the efference copy (``core.policy.features.TASK_MAP``). Off (default): byte-identical."""
     efcopy_sigma: float | None = None
     """The bump's sigma in scene units ([-1, 1]); None = one policy-grid cell (2 / grid)."""
     _last_centres: Tensor | None = field(default=None, init=False, repr=False)
@@ -108,11 +115,20 @@ class PolicySelector:
         self._last_centres = None
         return self.fallback.start_rollout(t0_type=t0_type, batch_size=batch_size, device=device)
 
-    def scorer_input(self, feats: Tensor, centres: Tensor | None) -> Tensor:
+    def scorer_input(self, feats: Tensor, centres: Tensor | None, task_map: Tensor | None = None) -> Tensor:
         """The scorer's input for the state encoder's ``feats`` [B, C, G, G] when the policy looks at
         ``centres`` [B, 2] (cy, cx) now (None: the scene centre, before any glimpse): ``feats`` itself,
-        or with the efference copy appended last. Every caller that runs the scorer itself (figures,
-        teacher-forced evaluation) must go through this, so the input is the selector's own."""
+        or with the task's map ``task_map`` [B, G', G'] (``self.task_map``) and then the efference copy appended.
+        Every caller that runs the scorer itself (figures, teacher-forced evaluation) must go through this, so the
+        input is the selector's own."""
+        if self.task_map:
+            if task_map is None:
+                raise ValueError("this policy reads the task's map (task_map group): the caller must hand it "
+                                 "(RolloutCtx.task_map)")
+            m = task_map.detach().float().unsqueeze(1)
+            if m.shape[-1] != feats.shape[-1]:
+                m = F.adaptive_avg_pool2d(m, feats.shape[-1])
+            feats = torch.cat([feats, m.to(feats.dtype)], dim=1)
         if not self.efference_copy:
             return feats
         from canvit.core.policy.features import efference_copy_map
@@ -150,7 +166,10 @@ class PolicySelector:
                 feats = self.encoder(state)  # type: ignore[operator]
         else:
             feats = self.encoder(state)  # type: ignore[operator]
-        if self.efference_copy:
+        if self.task_map:
+            map_fn = getattr(ctx, "task_map", None)
+            feats = self.scorer_input(feats, self._last_centres, map_fn(state) if map_fn is not None else None)
+        elif self.efference_copy:
             feats = self.scorer_input(feats, self._last_centres)
         # `ctx` may be None on this path (callers that never start a rollout, e.g. the
         # select_bn_eval tests): the historical code never read it here, so neither may this.

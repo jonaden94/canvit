@@ -353,11 +353,13 @@ def deploy_rollout_viewpoints(
     n: int,
     cond: Any = None,
     prob_maps: list | None = None,
+    task_map: Any = None,
 ) -> list[Viewpoint]:
     """Run the closed-loop deploy rollout, returning the viewpoints it actually took.
 
     ``cond`` (visual search): a zero-argument callable returning the target embedding for
-    a FiLM-conditioned scorer; None for every unconditioned policy.
+    a FiLM-conditioned scorer; None for every unconditioned policy. ``task_map`` (visual search's cosine map):
+    state -> [B, G, G] for a policy with the ``task_map`` input group (``RolloutCtx.task_map``); None otherwise.
 
     ``prob_maps``: if a list is passed, the policy's action distribution
     ``softmax(scores)`` [B, A] (float32, on device) is appended for every glimpse the
@@ -389,6 +391,8 @@ def deploy_rollout_viewpoints(
             ctx = sel.start_rollout(t0_type=t0_type, batch_size=batch_size, device=device)
             if cond is not None:
                 ctx.cond = cond
+            if task_map is not None:
+                ctx.task_map = task_map
             state, taken = None, []
             for t in range(n):
                 vp_type = t0_type if t == 0 else ViewpointType.RANDOM
