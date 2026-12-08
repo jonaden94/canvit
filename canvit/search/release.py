@@ -544,6 +544,9 @@ def make_release_loaders(cfg: SearchConfig, *, world_size: int = 1, rank: int = 
     batch_size) stream."""
     if cfg.prompt.eval_single_visual_cue:
         raise ValueError("--cfg.prompt.eval-single-visual-cue is for evaluation (harness.evaluate) only")
+    if cfg.prompt.eval_cosine_centre != "none":
+        raise ValueError("--cfg.prompt.eval-cosine-centre is for evaluation (harness.evaluate) only (training with it "
+                         "waits for the owner)")
     meta = release_meta(cfg.release_dir)
     log.info("search release %s (%s), seed %d, rank %d/%d, start step %d", meta["name"], cfg.release_dir,
              cfg.seed, rank, world_size, start_step)

@@ -906,3 +906,71 @@ def test_policy_residual_learn_starts_at_init_and_learns_w_pi():
     assert not torch.allclose(lw2, torch.log(torch.tensor([4.0, 2.0])))  # it learns
     with pytest.raises(ValueError, match="policy-residual"):
         _cfg(cosine_map=True, policy_residual_learn=True)
+
+
+def test_centre_cosine_inputs_projects_out_the_mean_patch_direction():
+    """--cfg.prompt.eval-cosine-centre (row 17 F2): the chosen rows' features and prompt lose their component along
+    m = the standardizer's mean over positions (normalised); other rows and mode 'none' are untouched."""
+    from canvit.search.model import centre_cosine_inputs
+    g = torch.Generator().manual_seed(0)
+    mean = torch.randn(10, 16, generator=g) + 3.0
+    m = torch.nn.functional.normalize(mean.mean(0), dim=0)
+    scene, raw = torch.randn(4, 5, 16, generator=g), torch.randn(4, 16, generator=g)
+    visual = torch.tensor([True, False, True, False])
+    s0, r0 = centre_cosine_inputs(scene, raw, visual, "none", mean)
+    assert s0 is scene and r0 is raw
+    s, r = centre_cosine_inputs(scene, raw, visual, "visual", mean)
+    assert torch.allclose(s[visual] @ m, torch.zeros(2, 5), atol=1e-5)
+    assert torch.allclose(r[visual] @ m, torch.zeros(2), atol=1e-5)
+    assert torch.equal(s[~visual], scene[~visual]) and torch.equal(r[~visual], raw[~visual])
+    p = torch.eye(16) - m[:, None] * m[None]
+    assert torch.allclose(s[visual], scene[visual] @ p, atol=1e-5)  # = the projector P = I - m m^T
+    s, r = centre_cosine_inputs(scene, raw, visual, "all", mean)
+    assert torch.allclose(s @ m, torch.zeros(4, 5), atol=1e-5) and torch.allclose(r @ m, torch.zeros(4), atol=1e-5)
+    with pytest.raises(ValueError, match="none / visual / all"):
+        centre_cosine_inputs(scene, raw, visual, "text", mean)
+
+
+@pytest.mark.parametrize("cosine_map", [False, True])
+def test_cosine_centre_off_is_unchanged_and_visual_touches_only_picture_rows(tmp_path, cosine_map):
+    """Default 'none' = the plain cosine (the model's map bit-equal to the formula); 'visual' leaves every text key of
+    the val bit-identical (text rows are not centred) and changes the picture map; training with it is refused."""
+    import json
+    from canvit.search.model import centre_cosine_inputs
+
+    def val(mode, d):
+        cfg = _cfg(visual_share=0.5, eval_cosine_baseline=True, cosine_map=cosine_map, eval_cosine_centre=mode)
+        task = _TinyPromptTask(replace(cfg, eval_policies=("policy", "greedy_cos")), rl=_rl(reward="fractional"))
+        model, head = task.build_model(torch.device("cpu"))
+        assert model.cosine_centre == mode
+        joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                                  generator=torch.Generator().manual_seed(0))
+        d.mkdir()
+        task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                      step=0, joint=joint, run_dir=d)
+        return task, model, json.loads((d / "eval.jsonl").read_text().splitlines()[0])
+
+    task, model, off = val("none", tmp_path / "off")
+    if cosine_map:
+        b = _batch(6, seed=3)
+        cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+        x = torch.randn(6, G, G, model.canvit.canvas_dim)
+        scene = model.scene["std"].destandardize(model.predict_scene(x).float())
+        assert torch.equal(model.cosine_map(x, cue).flatten(1),
+                           torch.nn.functional.cosine_similarity(scene, cue.raw[:, None].float(), dim=-1))
+        model.cosine_centre = "visual"
+        s, r = centre_cosine_inputs(scene, cue.raw.float(), cue.visual, "visual", model.scene["std"].mean)
+        c = model.cosine_map(x, cue).flatten(1)
+        assert torch.allclose(c, torch.nn.functional.cosine_similarity(s, r[:, None], dim=-1))
+        model.cosine_centre = "none"
+    _, _, on = val("visual", tmp_path / "on")
+    text = [k for k in off if k.startswith("text/") or k.startswith("cs18/text/")]
+    assert text and all(off[k] == on[k] or (off[k] != off[k] and on[k] != on[k]) for k in text)  # nan == nan
+    vis = [k for k in off if k.startswith("visual/") and ("loss" in k or "auc" in k)]
+    assert any(off[k] != on[k] for k in vis), "centring the picture rows changed nothing"
+
+
+def test_cosine_centre_is_refused_for_training():
+    from canvit.search.release import make_release_loaders
+    with pytest.raises(ValueError, match="evaluation"):
+        make_release_loaders(_cfg(eval_cosine_centre="visual"))

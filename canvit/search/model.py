@@ -140,13 +140,21 @@ class CanViTForVisualSearch(nn.Module):
                 pres = pres + w[:, 1] * c.flatten(1).amax(-1) + w[:, 2]
         return heat, pres
 
+    cosine_centre: str = "none"
+    """``--cfg.prompt.eval-cosine-centre`` (evaluation only; set by the task, not part of the checkpoint)."""
+
     def cosine_map(self, x, cue):
         """[B, G, G] cosine of the DINOv3 features predicted from canvas tokens ``x`` [B, G, G, D] (the scene head,
-        destandardized) and the prompt's raw L2-normalised vector: the training-free baseline's map."""
+        destandardized) and the prompt's raw L2-normalised vector: the training-free baseline's map (centred per
+        ``cosine_centre``, see ``centre_cosine_inputs``)."""
         b, g = x.shape[0], x.shape[1]
         scene = self.scene["std"].destandardize(self.predict_scene(x).float())  # type: ignore[index]
         assert scene.shape[1] == g * g, f"scene grid {scene.shape[1]} != canvas {g}x{g}"
-        return torch.nn.functional.cosine_similarity(scene, cue.raw[:, None].float(), dim=-1).view(b, g, g)
+        if self.cosine_centre == "none":
+            return torch.nn.functional.cosine_similarity(scene, cue.raw[:, None].float(), dim=-1).view(b, g, g)
+        scene, raw = centre_cosine_inputs(scene, cue.raw.float(), cue.visual, self.cosine_centre,
+                                          self.scene["std"].mean)  # type: ignore[index]
+        return torch.nn.functional.cosine_similarity(scene, raw[:, None], dim=-1).view(b, g, g)
 
     def predict_scene(self, x):
         """Standardized DINOv3 patch features predicted from canvas tokens ``x`` [B, G, G, D] -> [B, G*G, T]."""
@@ -183,3 +191,23 @@ class CanViTForVisualSearch(nn.Module):
         if getattr(model, "scene", None) is not None:
             model._load_scene_from(pretrained, model.prompt_kw["scene_grid"], pretrained_repo)  # type: ignore[index]
         return model
+
+
+def centre_cosine_inputs(scene: torch.Tensor, raw: torch.Tensor, visual: torch.Tensor, mode: str,
+                         mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``--cfg.prompt.eval-cosine-centre``: remove the component along the mean DINOv3 patch direction m
+    (``mean`` [positions, 768] = the scene standardizer's mean, averaged over positions and normalised) from the
+    predicted features ``scene`` [B, N, 768] and the prompt vectors ``raw`` [B, 768] of the rows ``mode`` selects
+    ('visual': ``visual`` rows; 'all': every row; 'none': unchanged). A cosine of the results is the cosine in the
+    subspace orthogonal to m."""
+    if mode == "none":
+        return scene, raw
+    if mode not in ("visual", "all"):
+        raise ValueError(f"cosine centre mode {mode!r}: none / visual / all")
+    m = torch.nn.functional.normalize(mean.float().mean(0), dim=0).to(scene.device)
+    rows = visual.bool() if mode == "visual" else torch.ones_like(visual, dtype=torch.bool)
+
+    def proj(v: torch.Tensor) -> torch.Tensor:
+        return v - (v @ m).unsqueeze(-1) * m
+
+    return (torch.where(rows[:, None, None], proj(scene), scene), torch.where(rows[:, None], proj(raw), raw))
