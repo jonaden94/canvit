@@ -12,9 +12,9 @@
 # Record: canvit_claude/canvit/search/zeroshot_improve/README.md (plan B, smoke, result).
 # Arms: ARM=cosmap (default; run exp51-cosmap-v5-s<seed>) | cosmap-distill (row 15 C1: + the distill loss, DINOv3 patch
 #   features of the scene from the canvas, weight 1; reason in the record) | residual-distill (row 15 exp51b = cosmap-distill + residual policy, Jonathan
-#   2026-12-08: policy logits = learned (output conv zero-init) + w_pi * c, w_pi = the heatmap's fitted w_h per prompt
-#   type (17.9 text / 12.96 picture, cosine_init), no inhibition of return; ENT = the entropy target, required: the
-#   batch-mean entropy of softmax(w_pi * c) on training trials, measured in the smoke)
+#   2026-12-08: policy logits = learned (output conv zero-init) + w_pi * c, no inhibition of return; w_pi fixed per prompt
+#   type so that softmax(w_pi * c) has entropy 4.0 on training trials (sweeps 17858619 / 17858620: 100.3 text / 58.3
+#   picture), entropy target ENT 4.0 (Jonathan's option (c)); record canvit_claude/canvit/search/zeroshot_improve/)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -53,7 +53,7 @@ ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.
 case $ARM in
   cosmap) ;;
   cosmap-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0" ;;
-  residual-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 17.9 12.96 --rl.entropy-target ${ENT:?ENT=<entropy target>}" ;;
+  residual-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --rl.entropy-target ${ENT:-4.0}" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
