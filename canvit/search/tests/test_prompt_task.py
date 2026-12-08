@@ -879,3 +879,30 @@ def test_policy_residual_starts_as_softmax_of_the_weighted_cosine_map_and_trains
     assert not j2.policy_selector.task_map_residual and j2.scorer.head[-1].weight.any()
     with pytest.raises(ValueError, match="cosine-map"):
         _cfg(policy_residual=(4.0, 2.0))
+
+
+def test_policy_residual_learn_starts_at_init_and_learns_w_pi():
+    """--cfg.prompt.policy-residual-learn (exp51c): log w_pi per type is a scorer parameter (policy group) starting at
+    log(policy_residual), so the policy starts exactly as the fixed-w_pi one; the policy loss moves it, eval.jsonl logs
+    it. Without an init it is refused."""
+    import json
+    cfg = _cfg(visual_share=0.5, cosine_map=True, policy_residual=(4.0, 2.0), policy_residual_learn=True)
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, _ = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    lw = joint.scorer.residual_log_w
+    assert any(p is lw for p in joint.policy_parameters())
+    assert torch.allclose(lw.exp(), torch.tensor([4.0, 2.0]))
+    b = _batch(6, seed=3)
+    cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+    w = task._residual_weight(cue)
+    assert torch.allclose(w, torch.where(cue.visual, torch.tensor(2.0), torch.tensor(4.0)))
+    assert w.requires_grad  # the policy loss reaches log w_pi
+    task2 = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    out = _run(task2, n_steps=3)
+    assert torch.isfinite(torch.tensor(out["total_loss"]))
+    lw2 = task2._joint.scorer.residual_log_w.detach()
+    assert not torch.allclose(lw2, torch.log(torch.tensor([4.0, 2.0])))  # it learns
+    with pytest.raises(ValueError, match="policy-residual"):
+        _cfg(cosine_map=True, policy_residual_learn=True)

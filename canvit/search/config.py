@@ -157,6 +157,10 @@ class PromptConfig:
     (w_pi text, w_pi picture), one per prompt type, FIXED (not learned); the scorer's output conv starts at zero, so
     the policy starts as softmax(w_pi * c) and learns the residual. Needs ``cosine_map`` and ``--rl.objective pg``.
     None (default) = off, byte-identical."""
+    policy_residual_learn: bool = False
+    """Row 15 exp51c (Jonathan 2026-12-08): w_pi LEARNED, as log w_pi per prompt type (a parameter on the policy's
+    scorer, so policy optimizer group, LR, clipping, checkpoint), initialised at log ``policy_residual``. Off
+    (default): w_pi fixed."""
     scene_optim_group: Literal["head", "backbone"] = "head"
     """The optimizer group of the kept scene head (norm + proj; its standardizer is a buffer): 'head' = the heads'
     LR (as before), 'backbone' = the backbone's (it is pretrained, and the cosine map's zero-shot quality rests on
@@ -364,6 +368,8 @@ class SearchConfig:
         if self.prompt.policy_residual is not None and not self.prompt.cosine_map:
             raise ValueError("--cfg.prompt.policy-residual adds w_pi * the cosine map to the policy: it needs "
                              "--cfg.prompt.cosine-map")
+        if self.prompt.policy_residual_learn and self.prompt.policy_residual is None:
+            raise ValueError("--cfg.prompt.policy-residual-learn learns w_pi of --cfg.prompt.policy-residual: set its init")
         if self.prompt.cosine_map and self.head == "xattn":
             raise ValueError("--cfg.prompt.cosine-map adds to the FiLM head's logits (unet / linear), not xattn")
         if {"greedy_cos", "greedy_cos_revisit"} & set(self.eval_policies) and not (prompt and self.prompt.eval_cosine_baseline):

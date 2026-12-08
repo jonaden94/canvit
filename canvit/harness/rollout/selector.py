@@ -146,13 +146,14 @@ class PolicySelector:
     @staticmethod
     def map_residual(task_map: Tensor, weight: Tensor, n_actions: int) -> Tensor:
         """[B, n_actions] = ``weight`` [B] x ``task_map`` [B, G, G], pooled to the action grid (sqrt(n_actions) per
-        axis) when G differs; detached (the policy gradient stays out of the model)."""
+        axis) when G differs. The map is detached (the policy gradient stays out of the model); ``weight`` is not, so a
+        learnable w_pi (``prompt.policy_residual_learn``) gets the policy loss's gradient."""
         g = int(round(n_actions ** 0.5))
         assert g * g == n_actions, f"residual policy needs a square fixation grid, got {n_actions} actions"
         m = task_map.detach().float()
         if m.shape[-1] != g:
             m = F.adaptive_avg_pool2d(m.unsqueeze(1), g).squeeze(1)
-        return weight.detach().float()[:, None] * m.reshape(m.shape[0], -1)
+        return weight.float()[:, None] * m.reshape(m.shape[0], -1)
 
     def note_fixation(self, centres: Tensor) -> None:
         """The fixation actually taken, when the caller overrides this selector's pick (teacher-forced
@@ -218,7 +219,7 @@ class PolicySelector:
             if was_training:
                 self.net.train()  # type: ignore[attr-defined]
             if residual is not None:
-                sel_scores = sel_scores + residual
+                sel_scores = sel_scores + residual.detach()
         else:
             sel_scores = scores.detach()
         if self.mode == "sample":

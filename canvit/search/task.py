@@ -491,6 +491,9 @@ class SearchRunTask:
         if self._prompt_mode:
             if conditioned:  # the prompt's 1x1 vector (detached: the policy gradient stays out of the prompt)
                 jp.scorer.add_module("prompt_cond", nn.Linear(model.canvit.backbone.embed_dim, c.cond_dim).to(device))
+            if c.prompt.policy_residual_learn:  # exp51c: learnable log w_pi (text, picture) on the scorer
+                init = torch.log(torch.tensor(c.prompt.policy_residual, dtype=torch.float32, device=device))
+                jp.scorer.register_parameter("residual_log_w", nn.Parameter(init))
         elif c.embedding == "separate":
             # The policy's own embedding rides on the scorer module, so the harness treats it as
             # policy parameters everywhere (requires_grad, grad clipping, DDP sync, checkpoint).
@@ -618,8 +621,12 @@ class SearchRunTask:
         return fn
 
     def _residual_weight(self, cue) -> Tensor:
-        """[B] the residual policy's w_pi per row: ``prompt.policy_residual`` (text, picture) by the cue's type."""
-        w = torch.tensor(self.cfg.prompt.policy_residual, device=cue.raw.device, dtype=torch.float32)
+        """[B] the residual policy's w_pi per row: ``prompt.policy_residual`` (text, picture) by the cue's type, or
+        exp(the learned log w_pi) with ``prompt.policy_residual_learn``."""
+        if self.cfg.prompt.policy_residual_learn:
+            w = self._joint.scorer.residual_log_w.exp()
+        else:
+            w = torch.tensor(self.cfg.prompt.policy_residual, device=cue.raw.device, dtype=torch.float32)
         return w[cue.visual.long()]
 
     def _train_length(self, step: int) -> int:
@@ -966,6 +973,8 @@ class SearchRunTask:
         kw = dict(model=model, val_loader=val_loader, device=device, step=step, run_dir=run_dir, joint=joint)
         per, full, out = self._evaluate_retinas(model, kw, policies=policies)
         flat = {**full, **{f"{name}/{k}": v for name, d in per.items() for k, v in d.items()}}
+        if joint is not None and self._prompt_mode and self.cfg.prompt.policy_residual_learn:  # exp51c's w_pi
+            flat |= dict(zip(("w_pi_text", "w_pi_visual"), joint.scorer.residual_log_w.detach().exp().tolist()))
         if self._cs18_on(joint):  # the zero-shot test next to the release val (cfg.eval_cs18)
             t_cs = time.perf_counter()
             kw_cs = kw | dict(val_loader=self._cs18_val_loader())
