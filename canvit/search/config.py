@@ -151,6 +151,12 @@ class PromptConfig:
     temperature that fits the training heatmaps with the map alone, and the logistic fit of presence on max(c), per
     type, measured on basic-v5 TRAINING trials with frozen exp38 step-442368 (row 15 record,
     ``canvit_claude/canvit/search/zeroshot_improve/cosine_init_fit.json``)."""
+    policy_residual: tuple[float, float] | None = None
+    """Residual policy (row 15 exp51b, Jonathan 2026-12-08): the policy's logits = its scorer's + w_pi * c (c = the
+    cosine map above, on the current canvas), softmax, sample (training) / argmax (eval); no inhibition of return.
+    (w_pi text, w_pi picture), one per prompt type, FIXED (not learned); the scorer's output conv starts at zero, so
+    the policy starts as softmax(w_pi * c) and learns the residual. Needs ``cosine_map`` and ``--rl.objective pg``.
+    None (default) = off, byte-identical."""
     scene_optim_group: Literal["head", "backbone"] = "head"
     """The optimizer group of the kept scene head (norm + proj; its standardizer is a buffer): 'head' = the heads'
     LR (as before), 'backbone' = the backbone's (it is pretrained, and the cosine map's zero-shot quality rests on
@@ -355,6 +361,9 @@ class SearchConfig:
             self.eval_policies = ("policy",) if prompt else ("random", "greedy", "policy")
         if self.prompt.cosine_map and not prompt:
             raise ValueError("--cfg.prompt.cosine-map needs --cfg.prompt.cue prompt (the prompt's raw vector)")
+        if self.prompt.policy_residual is not None and not self.prompt.cosine_map:
+            raise ValueError("--cfg.prompt.policy-residual adds w_pi * the cosine map to the policy: it needs "
+                             "--cfg.prompt.cosine-map")
         if self.prompt.cosine_map and self.head == "xattn":
             raise ValueError("--cfg.prompt.cosine-map adds to the FiLM head's logits (unet / linear), not xattn")
         if {"greedy_cos", "greedy_cos_revisit"} & set(self.eval_policies) and not (prompt and self.prompt.eval_cosine_baseline):

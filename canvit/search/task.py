@@ -479,6 +479,7 @@ class SearchRunTask:
             generator=generator, encode_model=model, scorer_input_norm="none",
             film_cond_dim=c.cond_dim if conditioned else None,
             task_map=self._prompt_mode and c.prompt.cosine_map,
+            task_map_residual=self._prompt_mode and c.prompt.policy_residual is not None,
         )
         if c.supervise == "last" and jp.reward.kind in ("fractional", "difference"):
             raise ValueError(
@@ -612,7 +613,14 @@ class SearchRunTask:
         def fn(state: RecurrentState) -> Tensor:
             with torch.no_grad():
                 return model.cosine_map(_canvas_hidden(model, state, cg).float(), cue_fn())
+        if self._prompt_mode and self.cfg.prompt.policy_residual is not None:  # PolicySelector.task_map_residual
+            fn.residual_weight = lambda: self._residual_weight(cue_fn())  # type: ignore[attr-defined]
         return fn
+
+    def _residual_weight(self, cue) -> Tensor:
+        """[B] the residual policy's w_pi per row: ``prompt.policy_residual`` (text, picture) by the cue's type."""
+        w = torch.tensor(self.cfg.prompt.policy_residual, device=cue.raw.device, dtype=torch.float32)
+        return w[cue.visual.long()]
 
     def _train_length(self, step: int) -> int:
         """Prompt-cued search's training glimpse count at ``step`` (owner 2026-11-26): ``prompt.train_timesteps``,
@@ -736,6 +744,10 @@ class SearchRunTask:
                 feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx],
                                                            tmap)
                 scores = joint.scorer(feats, cond=cond)
+                if joint.policy_selector.task_map_residual:  # the selector adds w_pi * c (residual policy)
+                    assert tmap is not None
+                    scores = scores.reshape(len(idx), -1) + joint.policy_selector.map_residual(
+                        tmap, self._residual_weight(targets[idx]), scores[0].numel())
         finally:
             enc.prev = prev
         g = int(round(scores[0].numel() ** 0.5))

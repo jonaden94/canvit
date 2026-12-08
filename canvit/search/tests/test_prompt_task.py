@@ -827,3 +827,55 @@ def test_cosine_map_refusals():
         SearchConfig(prompt=PromptConfig(cosine_map=True))
     with pytest.raises(ValueError, match="xattn"):
         replace(_cfg(cosine_map=True), head="xattn")
+
+
+def test_policy_residual_starts_as_softmax_of_the_weighted_cosine_map_and_trains():
+    """--cfg.prompt.policy-residual (exp51b): the scorer's output conv starts at zero, so the policy's logits are
+    exactly w_pi * c per row (w_pi by prompt type); training samples from them, deploy takes their argmax (= greedy on
+    the cosine map, no inhibition of return), the figures' logits match; the run trains and the learned part moves.
+    Off (default): no residual, the scorer's output conv keeps its random init."""
+    from canvit.harness.rollout.eval_viewpoints import deploy_selector
+    from canvit.harness.rollout.viewpoint import ViewpointType
+    cfg = _cfg(visual_share=0.5, cosine_map=True, policy_residual=(4.0, 2.0))
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, _ = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    sel = joint.policy_selector
+    assert sel.task_map_residual
+    last = joint.scorer.head[-1]
+    assert not last.weight.any() and not last.bias.any()
+    b = _batch(6, seed=3)
+    cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+    v = cue.visual
+    assert v.any() and (~v).any()
+    state = model.init_state(batch_size=6, canvas_grid_size=G)
+    state = type(state)(canvas=state.canvas + torch.randn_like(state.canvas), recurrent_cls=state.recurrent_cls,
+                        policy_tokens=state.policy_tokens)
+    from canvit.search.task import _canvas_hidden
+    c = model.cosine_map(_canvas_hidden(model, state, G).float(), cue)
+    w = torch.where(v, torch.tensor(2.0), torch.tensor(4.0))
+    want = w[:, None] * c.flatten(1)
+    for s in (sel, deploy_selector(joint)):
+        ctx = s.start_rollout(t0_type=ViewpointType.FULL, batch_size=6, device=torch.device("cpu"))
+        ctx.cond = lambda: task._policy_cond(model, cue)
+        ctx.task_map = task._map_fn(model, lambda: cue)
+        with torch.no_grad():
+            vp = s.select(vp_type=ViewpointType.RANDOM, ctx=ctx, t=1, batch_size=6, device=torch.device("cpu"),
+                          state=state)
+        assert torch.allclose(s.last_aux["scores"], want, atol=1e-5)
+        if s.mode == "argmax":  # deploy: the cosine map's argmax, revisits allowed
+            assert torch.equal(s.last_aux["flat_idx"], c.flatten(1).argmax(-1))
+            assert torch.allclose(vp.centers, s.vp_flat[c.flatten(1).argmax(-1)][:, :2])
+    logits = task._policy_logits(model, joint, state, cue, torch.arange(6))
+    assert torch.allclose(logits.flatten(1), want, atol=1e-5)
+    task2 = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    out = _run(task2, n_steps=3)
+    assert torch.isfinite(torch.tensor(out["total_loss"]))
+    assert task2._joint.scorer.head[-1].weight.any()  # the residual learns
+    off = _TinyPromptTask(_cfg(visual_share=0.5, cosine_map=True), rl=_rl(reward="fractional"))
+    m2, _ = off.build_model(torch.device("cpu"))
+    j2 = off.build_policy(m2, device=torch.device("cpu"), canvas_grid=G, generator=torch.Generator().manual_seed(0))
+    assert not j2.policy_selector.task_map_residual and j2.scorer.head[-1].weight.any()
+    with pytest.raises(ValueError, match="cosine-map"):
+        _cfg(policy_residual=(4.0, 2.0))

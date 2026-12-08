@@ -57,6 +57,7 @@ def build_policy(
     scorer_input_norm: str = "batch",
     film_cond_dim: int | None = None,
     task_map: bool = False,
+    task_map_residual: bool = False,
 ) -> JointPolicy:
     """Assemble a :class:`JointPolicy` for any task. ``encode_model`` defaults to
     ``SimpleNamespace(canvit=canvit)`` (the distill case); pass the task wrapper
@@ -67,8 +68,10 @@ def build_policy(
     scorer's input BatchNorm (``'none'`` drops it; it only equalises the handcrafted
     feature groups) and the width of the target embedding the scorer is FiLM-conditioned
     on (visual search). ``task_map``: the scorer also reads one map the task hands per glimpse (visual search's
-    cosine map; ``RolloutCtx.task_map``), its group gate starting at 0 so the policy starts as without it. The
-    defaults reproduce every existing task's scorer exactly."""
+    cosine map; ``RolloutCtx.task_map``), its group gate starting at 0 so the policy starts as without it.
+    ``task_map_residual`` (needs ``task_map``, PG, the fixation action space): the policy's logits = the scorer's +
+    w * the map (``PolicySelector.task_map_residual``), and the scorer's output conv starts at zero, so the policy
+    starts as softmax(w * map). The defaults reproduce every existing task's scorer exactly."""
     if encode_model is None:
         encode_model = SimpleNamespace(canvit=canvit)
 
@@ -299,6 +302,14 @@ def build_policy(
     if task_map:  # the map's group starts switched off: the policy starts as without it
         with torch.no_grad():
             scorer.frontend.gate[scorer_groups.index(TASK_MAP)] = 0.0
+    if task_map_residual:
+        if not task_map or not isinstance(obj, PG) or action_space != "fixation" or scorer.vhead is not None:
+            raise ValueError("task_map_residual needs task_map, objective='pg', the fixation action space (foveated) "
+                             "and no dueling head")
+        with torch.no_grad():  # the learned part starts at 0: the policy starts as softmax(w * map)
+            last = scorer.head[-1] if isinstance(scorer.head, torch.nn.Sequential) else scorer.head
+            last.weight.zero_()
+            last.bias.zero_()
     scorer.train()
 
     encoder = StateEncoder(encode_model, canvas_grid=canvas_grid, feature_groups=feature_groups)
@@ -311,7 +322,7 @@ def build_policy(
         mode="argmax" if isinstance(obj, QReg) else "sample",  # PG and VPG are both on-policy
         prime_on_policy=rl.prime_on_policy if isinstance(obj, QReg) else 1.0,
         feats_detached=rl.feats_detached, select_bn_eval=rl.select_bn_eval, generator=generator,
-        efference_copy=rl.efference_copy, task_map=task_map,
+        efference_copy=rl.efference_copy, task_map=task_map, task_map_residual=task_map_residual,
     )
 
     jp = JointPolicy(

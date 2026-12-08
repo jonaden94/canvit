@@ -100,6 +100,11 @@ class PolicySelector:
     task_map: bool = False
     """Append the task's map (``RolloutCtx.task_map``, detached: the policy gradient stays out of the model) as an
     input channel, before the efference copy (``core.policy.features.TASK_MAP``). Off (default): byte-identical."""
+    task_map_residual: bool = False
+    """Residual policy (visual search, exp51b): ADD ``w * task_map`` to the scorer's logits before softmax / argmax, with
+    ``w`` [B] from the map callable's ``residual_weight()`` (``RolloutCtx.task_map`` must carry it). The loss and the
+    entropy see the summed logits, so with a zero learned part the policy IS softmax(w * map). Needs ``task_map`` and
+    the fixation action space (one score per map cell). Off (default): byte-identical."""
     efcopy_sigma: float | None = None
     """The bump's sigma in scene units ([-1, 1]); None = one policy-grid cell (2 / grid)."""
     _last_centres: Tensor | None = field(default=None, init=False, repr=False)
@@ -138,6 +143,17 @@ class PolicySelector:
         sigma = self.efcopy_sigma if self.efcopy_sigma is not None else 2.0 / grid
         return torch.cat([feats, efference_copy_map(centres.to(feats.device), grid, sigma).to(feats.dtype)], dim=1)
 
+    @staticmethod
+    def map_residual(task_map: Tensor, weight: Tensor, n_actions: int) -> Tensor:
+        """[B, n_actions] = ``weight`` [B] x ``task_map`` [B, G, G], pooled to the action grid (sqrt(n_actions) per
+        axis) when G differs; detached (the policy gradient stays out of the model)."""
+        g = int(round(n_actions ** 0.5))
+        assert g * g == n_actions, f"residual policy needs a square fixation grid, got {n_actions} actions"
+        m = task_map.detach().float()
+        if m.shape[-1] != g:
+            m = F.adaptive_avg_pool2d(m.unsqueeze(1), g).squeeze(1)
+        return weight.detach().float()[:, None] * m.reshape(m.shape[0], -1)
+
     def note_fixation(self, centres: Tensor) -> None:
         """The fixation actually taken, when the caller overrides this selector's pick (teacher-forced
         evaluation): the efference copy must show where the model looks, not what it proposed."""
@@ -166,9 +182,11 @@ class PolicySelector:
                 feats = self.encoder(state)  # type: ignore[operator]
         else:
             feats = self.encoder(state)  # type: ignore[operator]
+        tmap: Tensor | None = None
         if self.task_map:
             map_fn = getattr(ctx, "task_map", None)
-            feats = self.scorer_input(feats, self._last_centres, map_fn(state) if map_fn is not None else None)
+            tmap = map_fn(state) if map_fn is not None else None
+            feats = self.scorer_input(feats, self._last_centres, tmap)
         elif self.efference_copy:
             feats = self.scorer_input(feats, self._last_centres)
         # `ctx` may be None on this path (callers that never start a rollout, e.g. the
@@ -179,6 +197,14 @@ class PolicySelector:
             scores = self.net(feats.float()).reshape(batch_size, -1)  # type: ignore[operator]
         else:
             scores = self.net(feats.float(), cond=cond).reshape(batch_size, -1)  # type: ignore[operator]
+        residual: Tensor | None = None
+        if self.task_map_residual:
+            weight_fn = getattr(getattr(ctx, "task_map", None), "residual_weight", None)
+            if tmap is None or weight_fn is None:
+                raise ValueError("task_map_residual: the caller must hand a task map with residual_weight() "
+                                 "(RolloutCtx.task_map)")
+            residual = self.map_residual(tmap, weight_fn(), scores.shape[1])
+            scores = scores + residual
         if self.select_bn_eval:
             # Mode (b): SELECT under eval-mode BN (running stats), keeping `scores` — the
             # train-mode forward — for the loss. See the field docstring.
@@ -191,6 +217,8 @@ class PolicySelector:
                     sel_scores = self.net(feats.float(), cond=cond).reshape(batch_size, -1)  # type: ignore[operator]
             if was_training:
                 self.net.train()  # type: ignore[attr-defined]
+            if residual is not None:
+                sel_scores = sel_scores + residual
         else:
             sel_scores = scores.detach()
         if self.mode == "sample":
