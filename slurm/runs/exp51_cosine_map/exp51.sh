@@ -17,6 +17,10 @@
 #   picture), entropy target ENT 4.0 (Jonathan's option (c)); record canvit_claude/canvit/search/zeroshot_improve/)
 #   | residual-learn-distill (row 15 exp51c, Jonathan 2026-12-08: = residual-distill with log w_pi LEARNED per prompt type,
 #   init log 100.3 / log 58.3, policy group)
+#   | cosmap-distill-nocond (row 17 exp51d, c2, canvit_manager 2026-12-08: = cosmap-distill with NO prompt conditioning
+#   in the backbone (AdaLN off, no prompt tokens): the prompt enters only the heads (FiLM), the cosine map and the
+#   policy, so the canvas stays prompt-free as the distill target and the cosine map assume; reason:
+#   canvit_claude/canvit/search/zeroshot_improve/picture_drop/README.md)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -57,6 +61,7 @@ case $ARM in
   cosmap-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0" ;;
   residual-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --rl.entropy-target ${ENT:-4.0}" ;;
   residual-learn-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
+  cosmap-distill-nocond) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
