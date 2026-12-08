@@ -277,6 +277,14 @@ class SearchConfig:
     strict ``found`` / ``hit`` (point inside the box) do not depend on it."""
     eval_seed: int = 1234
     limit_val_batches: int | None = None
+    eval_cs18: bool = True
+    """Prompt-cued search on the release (``dataset='release'``, ``prompt.cue='prompt'``) with a learned policy:
+    every validation also runs the COCO-Search18 zero-shot test (``split``'s valid pairs from ``data_root``, the
+    loader of ``harness.evaluate --cfg.dataset coco_search18``) after the release val, with the learned policy only
+    and the same prompt types (text = the category name, visual = the category's prompt from the release's
+    ``vp_test``). Keys ``cs18/<key>`` (with ``--cfg.retina all`` also ``cs18/<retina>/<key>``); never part of
+    ``best_metric``. Seeded like the release val, so training is unchanged. Off: ``--cfg.no-eval-cs18``; no effect
+    in other modes."""
 
     # --- optimisation -----------------------------------------------------------------
     batch_size: int = 16

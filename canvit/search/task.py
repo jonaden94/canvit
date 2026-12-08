@@ -11,6 +11,7 @@ policy trained JOINTLY (``default_spec``).
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any
@@ -910,7 +911,11 @@ class SearchRunTask:
         over retinas goes under the usual keys (so ``best_metric`` and best.pt follow it), each retina's
         values under ``<retina>/<key>`` (prompt-cued: ``<retina>/<type>/<key>`` too; all of them in
         ``eval.jsonl``; the tracker gets the last-glimpse ``found`` / ``hit`` / ``correct_found`` /
-        ``presence_acc`` (and ``found_mean``) per retina), and its figures under ``visualization/<retina>/``."""
+        ``presence_acc`` (and ``found_mean``) per retina), and its figures under ``visualization/<retina>/``.
+
+        ``cfg.eval_cs18`` (prompt-cued search on the release with a learned policy, on by default): then the same
+        again on COCO-Search18's valid pairs (the zero-shot test), learned policy only, every key prefixed ``cs18/``
+        (figures under ``cs18/``); the release val alone decides ``best_metric``."""
         T = self.cfg.n_timesteps
         pct = percent_label(self.cfg.overlap_box_frac)
         if self._prompt_mode and self.cfg.prompt.eval_cosine_baseline and getattr(model, "scene", None) is None:
@@ -919,42 +924,72 @@ class SearchRunTask:
         if not policies:
             raise ValueError(f"no fixation rule to validate: --cfg.eval-policies {self.cfg.eval_policies} without a "
                              "trained policy; list random and/or greedy")
-        kw = dict(model=model, val_loader=val_loader, device=device, step=step, run_dir=run_dir, joint=joint,
-                  policies=policies)
-        names_r = self._retina_names(model)
-        per: dict[str, dict[str, float]] = {}
-        if names_r is None:
-            full, out = self._evaluate_types(**kw)
-        else:
-            patcher = model.canvit.patcher
-            outs: dict[str, dict[str, float]] = {}
-            try:
-                for i, name in enumerate(names_r):
-                    patcher.set_retinas(i)
-                    per[name], outs[name] = self._evaluate_types(**kw, viz_prefix=f"{name}/")
-            finally:
-                patcher.set_retinas(None)
-            keys = set.intersection(*(set(v) for v in per.values()))
-            full = {k: sum(v[k] for v in per.values()) / len(per) for k in sorted(keys)}
-            first = next(iter(outs.values()))
-            out = {k: sum(o[k] for o in outs.values()) / len(outs) for k in first if all(k in o for o in outs.values())}
-            L = T - 1
-            for name, d in per.items():
-                out.update({f"{name}/{k}_t{L}_{p}": d[f"{k}_t{L}_{p}"]
-                            for k in ("found", "hit", "found_cell", "hit_cell", "correct_found", "presence_acc")
-                            for p in policies if f"{k}_t{L}_{p}" in d})
-                out.update({f"{name}/{c}_mean_{p}": d[f"{c}_mean_{p}"] for c in ("found", "found_cell")
-                            for p in policies if f"{c}_mean_{p}" in d})
+        kw = dict(model=model, val_loader=val_loader, device=device, step=step, run_dir=run_dir, joint=joint)
+        per, full, out = self._evaluate_retinas(model, kw, policies=policies)
+        flat = {**full, **{f"{name}/{k}": v for name, d in per.items() for k, v in d.items()}}
+        if self._cs18_on(joint):  # the zero-shot test next to the release val (cfg.eval_cs18)
+            t_cs = time.perf_counter()
+            kw_cs = kw | dict(val_loader=self._cs18_val_loader())
+            per_c, full_c, out_c = self._evaluate_retinas(model, kw_cs, policies=["policy"], viz_prefix="cs18/")
+            flat |= {f"cs18/{k}": v for k, v in full_c.items()}
+            flat |= {f"cs18/{name}/{k}": v for name, d in per_c.items() for k, v in d.items()}
+            out |= {f"cs18/{k}": v for k, v in out_c.items()}
+            log.info("step %d  COCO-Search18 val: %.1fs", step, time.perf_counter() - t_cs)
         if run_dir is not None:
             import json
             from pathlib import Path
             Path(run_dir).mkdir(parents=True, exist_ok=True)  # an empty tmp dir can vanish (tests)
-            flat = {**full, **{f"{name}/{k}": v for name, d in per.items() for k, v in d.items()}}
             with open(Path(run_dir) / "eval.jsonl", "a") as f:
                 f.write(json.dumps({"step": step, **flat}) + "\n")
         if tracker is not None:
             tracker.log_metrics({f"overview/{k}": v for k, v in self._overview(full, T, pct).items()}, step=step)
         return out
+
+    def _evaluate_retinas(self, model, kw: dict, *, policies, viz_prefix: str = ""):
+        """:meth:`_evaluate_types` once, or once per retina under ``--cfg.retina all`` (see :meth:`evaluate`).
+        Returns (per retina {key: value}, every metric, the tracker's metrics)."""
+        T = self.cfg.n_timesteps
+        names_r = self._retina_names(model)
+        per: dict[str, dict[str, float]] = {}
+        if names_r is None:
+            full, out = self._evaluate_types(**kw, policies=policies, viz_prefix=viz_prefix)
+            return per, full, out
+        patcher = model.canvit.patcher
+        outs: dict[str, dict[str, float]] = {}
+        try:
+            for i, name in enumerate(names_r):
+                patcher.set_retinas(i)
+                per[name], outs[name] = self._evaluate_types(**kw, policies=policies,
+                                                             viz_prefix=f"{viz_prefix}{name}/")
+        finally:
+            patcher.set_retinas(None)
+        keys = set.intersection(*(set(v) for v in per.values()))
+        full = {k: sum(v[k] for v in per.values()) / len(per) for k in sorted(keys)}
+        first = next(iter(outs.values()))
+        out = {k: sum(o[k] for o in outs.values()) / len(outs) for k in first if all(k in o for o in outs.values())}
+        L = T - 1
+        for name, d in per.items():
+            out.update({f"{name}/{k}_t{L}_{p}": d[f"{k}_t{L}_{p}"]
+                        for k in ("found", "hit", "found_cell", "hit_cell", "correct_found", "presence_acc")
+                        for p in policies if f"{k}_t{L}_{p}" in d})
+            out.update({f"{name}/{c}_mean_{p}": d[f"{c}_mean_{p}"] for c in ("found", "found_cell")
+                        for p in policies if f"{c}_mean_{p}" in d})
+        return per, full, out
+
+    def _cs18_on(self, joint) -> bool:
+        """``cfg.eval_cs18`` applies: prompt-cued search on the release, with a learned policy to run."""
+        return (self.cfg.eval_cs18 and self._prompt_mode and self.cfg.dataset == "release" and joint is not None)
+
+    def _cs18_val_loader(self):
+        """COCO-Search18's zero-shot val loader (``harness.evaluate``'s, the run's config on ``coco_search18``),
+        built at the first use and kept."""
+        if getattr(self, "_cs18_loader", None) is None:
+            from dataclasses import replace
+
+            from .data import make_search_val_loader
+            cfg = replace(self.cfg, dataset="coco_search18", coco_part="valid", coco_text={})
+            self._cs18_loader, _ = make_search_val_loader(cfg)
+        return self._cs18_loader
 
     def _attach_scene_head(self, model) -> None:
         """The cosine baseline on a checkpoint without the pretraining scene head: take it from ``cfg.model_repo``

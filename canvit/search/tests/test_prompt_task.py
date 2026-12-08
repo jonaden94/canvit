@@ -79,6 +79,9 @@ class _TinyPromptTask(SearchRunTask):
     def build_val_loader(self):
         return [_batch(6, seed=100), _batch(6, seed=101)]
 
+    def _cs18_val_loader(self):  # the COCO-Search18 pass (cfg.eval_cs18) on other synthetic trials
+        return [_batch(6, seed=200)]
+
 
 def _cfg(**prompt) -> SearchConfig:
     return SearchConfig(dataset="release", prompt=PromptConfig(cue="prompt", **prompt), scene_size=S,
@@ -684,3 +687,76 @@ def test_roc_auc_equals_the_pairwise_count_with_ties():
     assert roc_auc(torch.arange(4.0), torch.tensor([False, False, True, True])) == 1.0
     import math
     assert math.isnan(roc_auc(torch.ones(3), torch.ones(3, dtype=torch.bool)))  # one class only
+
+
+def test_cs18_val_keys_policy_only_and_switch(tmp_path):
+    """cfg.eval_cs18 (default on): every validation of a prompt-cued release run with a learned policy also runs the
+    COCO-Search18 pass, learned policy only, keys cs18/...; the release keys (and best_metric) are those of a run
+    without it; off with the switch, and without a learned policy."""
+    import json
+    cfg = replace(_cfg(visual_share=0.5), eval_policies=("policy", "random"))
+    assert cfg.eval_cs18
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    kw = dict(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"), step=0)
+    out = task.evaluate(**kw, joint=joint, run_dir=tmp_path / "on")
+    off = _TinyPromptTask(replace(cfg, eval_cs18=False), rl=_rl(reward="fractional"))
+    off._joint = task._joint  # build_policy's binding
+    out_off = off.evaluate(**kw, joint=joint, run_dir=tmp_path / "off")
+    cs = {k: v for k, v in out.items() if k.startswith("cs18/")}
+    assert {k: v for k, v in out.items() if k not in cs} == out_off  # the release val is untouched
+    for ty in ("text", "visual"):
+        assert f"cs18/{ty}/found_cell_mean_policy" in cs and f"cs18/{ty}/found_t2_policy" in cs
+    assert "cs18/found_cell_mean_policy" in cs and not any("random" in k for k in cs)  # learned policy only
+    assert cs["cs18/found_cell_mean_policy"] != out["found_cell_mean_policy"]  # other trials
+    row = json.loads((tmp_path / "on" / "eval.jsonl").read_text())
+    row_off = json.loads((tmp_path / "off" / "eval.jsonl").read_text())
+    assert {k: v for k, v in row.items() if not k.startswith("cs18/")} == row_off
+    assert row["cs18/found_cell_mean_policy"] == cs["cs18/found_cell_mean_policy"]
+    assert not any(k.startswith("cs18/") for k in task.evaluate(**kw, joint=None) if k)  # no policy: no pass
+
+
+def test_cs18_val_leaves_training_bit_identical():
+    """Training with a COCO-Search18 pass at every validation (eval every step) ends with exactly the weights of a
+    run without it: the pass is seeded inside the eval's forked RNG and touches no training state."""
+    def train(on: bool):
+        task = _TinyPromptTask(replace(_cfg(visual_share=0.5), eval_cs18=on), rl=_rl(reward="fractional"))
+        settings = RunSettings(n_steps=3, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0,
+                               device="cpu", tracker="none")
+        last = run(task=task, spec=task.default_spec(), settings=settings)
+        return last, {**task.built.state_dict(), **{f"policy.{k}": v for k, v in task._joint.state_dict().items()}}
+    last_on, sd_on = train(True)
+    last_off, sd_off = train(False)
+    assert last_on["total_loss"] == last_off["total_loss"]
+    def same(a, b, k):
+        if isinstance(a, torch.Tensor):
+            assert torch.equal(a, b), k
+        elif isinstance(a, dict):
+            assert a.keys() == b.keys(), k
+            for j in a:
+                same(a[j], b[j], f"{k}.{j}")
+        else:
+            assert a == b, k
+    same(sd_on, sd_off, "")
+
+
+def test_cs18_val_reads_the_real_coco_loader(fake_cs18, fake_vp_release):  # noqa: F811
+    """The pass's loader is harness.evaluate's COCO-Search18 val loader from the run's (release) config: valid
+    pairs, category names as text, the release's vp_test prompts; built once and kept."""
+    root, _ = fake_cs18
+    cfg = replace(_cfg(visual_share=0.5), data_root=root, release_dir=fake_vp_release)
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    loader = SearchRunTask._cs18_val_loader(task)
+    assert SearchRunTask._cs18_val_loader(task) is loader
+    b = next(iter(loader))
+    assert "vp_feat" in b and "target" in b and set(b["text"]) <= {
+        "bottle", "bowl", "car", "chair", "clock", "cup", "fork", "keyboard", "knife", "laptop"}
+    task._cs18_val_loader = lambda: loader
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                        step=0, joint=joint)
+    assert "cs18/text/found_mean_policy" in out and "cs18/visual/found_mean_policy" in out
