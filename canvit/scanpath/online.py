@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -158,6 +160,116 @@ def build(cs18, fv, *, fit_cs18: dict, fit_fv: dict, scene: int, frame, n_images
     return out
 
 
+def _tp_subset(st, fx_all, *, fit: dict, scene: int, frame, n_stimuli: int, per_stimulus: int,
+               rng: np.random.Generator, ppd: float, kde_deg: float) -> dict:
+    """``n_stimuli`` target-present stimuli with distinct pictures and ``per_stimulus`` of each one's scanpaths, from
+    ``(st, fx_all)`` (one part of COCO-Search18, as ``data.load_dataset`` returns it): images, maps and scanpath rows
+    in the cache's layout, plus the target box in scene coordinates (x0, y0, x1, y1). The centre bias is the
+    leave-one-image-out KDE of ALL target-present fixations of that part, with the full evaluation's ``fit``."""
+    from .data import ScanpathDataset, letterbox_geometry, pixel_to_scene
+    from .evaluate import centre_bias_model, select
+    fx = select(fx_all, condition="tp", limit=None)
+    stem = lambda p: Path(p).stem  # noqa: E731
+    sp_n = np.asarray(fx.scanpaths.n)
+    cand = np.unique(sp_n)
+    rng.shuffle(cand)
+    chosen, taken = [], set()  # a picture can be several stimuli (one per cue): each picture at most once
+    for n in cand:
+        if stem(st.filenames[n]) not in taken:
+            chosen.append(int(n))
+            taken.add(stem(st.filenames[n]))
+        if len(chosen) == n_stimuli:
+            break
+    images = np.sort(np.array(chosen))
+    mean, std = (torch.tensor(v)[:, None, None] for v in (IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD))
+    n_img = len(images)
+    out: dict[str, Any] = {"stems": [stem(st.filenames[n]) for n in images], "stimulus": [int(n) for n in images],
+                           "frac": torch.zeros(n_img, FINE * FINE), "images": torch.zeros(n_img, 3, scene, scene,
+                                                                                       dtype=torch.uint8),
+                           "deg": torch.zeros(n_img), "cb": torch.zeros(n_img, FINE * FINE),
+                           "human": torch.zeros(n_img, FINE * FINE)}
+    cb_model = centre_bias_model(st, fx, fit)
+    ds = ScanpathDataset(st, fx, scene_size=scene, frame=frame)
+    bboxes = np.asarray(fx.scanpaths.scanpath_attributes["target_bbox"], float)  # stimulus px (x, y, w, h)
+    rows: dict[str, list] = {"image": [], "cue": [], "fix": [], "length": [], "cell": [], "bbox": []}
+    for i, n in enumerate(images):
+        stim = st.stimuli[n]
+        frac, cbm, pcell = _fine_maps(stim, cb_model.log_density(stim), scene=scene, frame=frame)
+        out["frac"][i], out["cb"][i] = torch.from_numpy(frac).float(), torch.from_numpy(cbm).float()
+        h, w = stim.shape[:2]
+        ch, cw, _, _ = letterbox_geometry(h, w, scene, frame)
+        out["deg"][i] = (w / cw) * (scene / 2) / ppd
+        ks = np.flatnonzero(sp_n == n)
+        ks = np.sort(rng.choice(ks, min(per_stimulus, len(ks)), replace=False))
+        points = []
+        for k in ks:
+            item = ds[int(k)]
+            if not out["images"][i].any():
+                out["images"][i] = (item["image"] * std + mean).mul(255).round().clamp(0, 255).to(torch.uint8)
+            L_k = int(item["n_fix"])
+            xs = np.clip(np.asarray(fx.scanpaths.xs[k][:L_k], float).astype(int), 0, w - 1)
+            ys = np.clip(np.asarray(fx.scanpaths.ys[k][:L_k], float).astype(int), 0, h - 1)
+            x, y, bw, bh = bboxes[k]
+            corners = torch.tensor([[x, y], [x + bw, y + bh]], dtype=torch.float64)
+            rows["image"].append(i)
+            rows["cue"].append(int(item["cue"]))
+            rows["fix"].append(item["fix"])
+            rows["length"].append(L_k)
+            rows["cell"].append(torch.from_numpy(pcell[ys, xs]).long())
+            rows["bbox"].append(pixel_to_scene(corners, hw=(h, w), scene=scene, frame=frame).reshape(4).float())
+            points.append(item["fix"][1:].numpy())
+        out["human"][i] = torch.from_numpy(_kde(np.concatenate(points), frac, kde_deg / float(out["deg"][i]))).float()
+    L = max(rows["length"])
+    fix = torch.full((len(rows["fix"]), L, 2), float("nan"))
+    cells = torch.full((len(rows["fix"]), L), -1, dtype=torch.long)
+    for j, (f, c) in enumerate(zip(rows["fix"], rows["cell"])):
+        fix[j, :len(f)], cells[j, :len(c)] = f, c
+    out["rows"] = {"image": torch.tensor(rows["image"]), "cue": torch.tensor(rows["cue"]), "fix": fix, "cell": cells,
+                   "length": torch.tensor(rows["length"]), "bbox": torch.stack(rows["bbox"]), "fit": dict(fit)}
+    hw = [st.sizes[n] for n in images]
+    out["hw"] = torch.tensor([[int(h), int(w)] for h, w in hw])
+    out["content"] = torch.stack([_content(int(h), int(w), scene, frame) for h, w in hw])
+    return out
+
+
+def build_fit_score(cs18_train, cs18_valid, *, fit: dict, scene: int, frame, n_stimuli: int = 100,
+                    per_stimulus: int = 5, seed: int = 0, ppd: float = 31.1, kde_deg: float = 1.0) -> dict:
+    """The cache for logging during training (c2, 2026-12-08; Jonathan's decisions via canvit_manager), two parts:
+
+    - ``tp`` (SCORED): COCO-Search18 split1 VALID, target present, ``n_stimuli`` x ``per_stimulus`` scanpaths. Raw and
+      calibrated IG, rho and W1 are measured here. (Jonathan, 12-08: the in-training eval scores on valid, overruling
+      the no-valid rule for this; logging only, never selection.)
+    - ``fit`` (CALIBRATION only): COCO-Search18 split1 TRAIN, target present, the same counts. pysaliency's calibration
+      is fitted on these maps at every eval, frozen, and applied to the ``tp`` maps.
+
+    The two parts share the cache's image list (valid images first). ``cs18_*``: ``(stimuli, fixations)`` as
+    ``data.load_dataset`` returns them; ``fit`` the full evaluation's centre-bias fit (both parts)."""
+    rng = np.random.default_rng(seed)
+    parts = {name: _tp_subset(st, fx, fit=fit, scene=scene, frame=frame, n_stimuli=n_stimuli,
+                              per_stimulus=per_stimulus, rng=rng, ppd=ppd, kde_deg=kde_deg)
+             for name, (st, fx) in (("tp", cs18_valid), ("fit", cs18_train))}
+    n_v = len(parts["tp"]["stems"])
+    n_all = n_v + len(parts["fit"]["stems"])
+    out: dict[str, Any] = {"version": VERSION, "kind": "fit_score", "scene": scene, "frame": frame, "fine": FINE,
+                           "ppd": ppd, "kde_deg": kde_deg, "seed": seed, "sets": {},
+                           "stems": parts["tp"]["stems"] + parts["fit"]["stems"],
+                           "cs18_stimulus": parts["tp"]["stimulus"] + parts["fit"]["stimulus"],
+                           "cs18_part": ["validation"] * n_v + ["train"] * (n_all - n_v)}
+    for k in ("frac", "images", "deg", "hw", "content"):
+        out[k] = torch.cat([parts["tp"][k], parts["fit"][k]])
+    out["deg_per_unit"] = out.pop("deg")
+    for name, off in (("tp", 0), ("fit", n_v)):
+        P = parts[name]
+        cb, human = torch.zeros(n_all, FINE * FINE), torch.zeros(n_all, FINE * FINE)
+        cb[off:off + len(P["stems"])], human[off:off + len(P["stems"])] = P["cb"], P["human"]
+        out["sets"][name] = P["rows"] | {"image": P["rows"]["image"] + off, "cb": cb, "human": human,
+                                         "role": "score" if name == "tp" else "calibration"}
+        log.info("human subset %s (%s): %d scanpaths on %d images", name,
+                 "valid, scored" if name == "tp" else "train, calibration only", len(P["rows"]["image"]),
+                 len(P["stems"]))
+    return out
+
+
 def _content(h: int, w: int, scene: int, frame) -> Tensor:
     from .data import pixel_to_scene
     return pixel_to_scene(torch.tensor([[0.0, 0.0], [float(w), float(h)]]), hw=(h, w), scene=scene,
@@ -189,6 +301,106 @@ def _image_average(v: Tensor, image: Tensor) -> float:
     return float((s / c).mean())
 
 
+def _spearman(a: Tensor, b: Tensor) -> float:
+    """Spearman's rank correlation (no tie correction; 0 for fewer than 3 points)."""
+    if a.numel() < 3:
+        return 0.0
+    r = torch.stack([a.argsort().argsort().double(), b.argsort().argsort().double()])
+    return float(torch.corrcoef(r)[0, 1].nan_to_num(0.0))
+
+
+def saccade_stats(own: Tensor, human: Tensor, length: Tensor, bbox: Tensor, cell: float) -> dict[str, float]:
+    """Saccade statistics of target-present trials, in scene units (ported from branch ``saccade-prior`` ce516a2,
+    ``canvit/search/saccade_stats.py``; one-cell bins, Jonathan 2026-12-07). ``own`` [N, m, 2] the policy's own
+    scanpaths (glimpse 0 = the start), ``human`` [N, L, 2] the humans' (NaN-padded, ``length`` [N] valid), ``bbox``
+    [N, 4] the target box (x0, y0, x1, y1), ``cell`` the grid's cell width. Per saccade t = 1..m-1:
+
+    - ``len_rho_t<t>``: Spearman's rho between the saccade's length and the distance from where it starts to the
+      target box's centre (the policy's own scanpaths); ``len_rho_human_t<t>``: the same for the humans' saccade t
+      (people on COCO-Search18 valid: .37 / .76 / .68).
+    - ``sacc_w1_t<t>``: Wasserstein-1 distance (scene units) between the policy's and the humans' length histograms
+      in ONE-CELL bins; ``sacc_w1``: their mean over t."""
+    mid = torch.stack([(bbox[:, 0] + bbox[:, 2]) / 2, (bbox[:, 1] + bbox[:, 3]) / 2], -1)
+    nb = int(math.ceil(2 * math.sqrt(2) / cell)) + 2
+    out: dict[str, float] = {}
+    w1s = []
+    for t in range(1, own.shape[1]):
+        lo = (own[:, t] - own[:, t - 1]).norm(dim=-1)
+        out[f"len_rho_t{t}"] = _spearman(lo, (mid - own[:, t - 1]).norm(dim=-1))
+        ok = length > t
+        if ok.sum() < 3:
+            continue
+        lh = (human[ok, t] - human[ok, t - 1]).norm(dim=-1)
+        out[f"len_rho_human_t{t}"] = _spearman(lh, (mid[ok] - human[ok, t - 1]).norm(dim=-1))
+        hist = [torch.bincount((v / cell).round().long().clamp(max=nb - 1), minlength=nb).double() for v in (lo, lh)]
+        q, h = (x / x.sum() for x in hist)
+        w1s.append(float((q.cumsum(0) - h.cumsum(0)).abs().sum() * cell))
+        out[f"sacc_w1_t{t}"] = w1s[-1]
+    if w1s:
+        out["sacc_w1"] = sum(w1s) / len(w1s)
+    return out
+
+
+def _content_box(frac: Tensor, g: int) -> tuple[slice, slice]:
+    """The rows and columns of the g x g grid that hold image pixels in any of the images ``frac`` [I, g*g]. Every
+    cell inside the box must hold pixels of every image (true for COCO-Search18's 1680x1050 displays, whose content
+    is exactly 20 of 32 rows): the calibration runs pysaliency's module on the content cells only, so padding cells
+    are masked by cropping them away, with no cell half-masked inside."""
+    on = (frac > 0).reshape(-1, g, g)
+    rows, cols = on.any(0).any(1).nonzero().flatten(), on.any(0).any(0).nonzero().flatten()
+    r, c = slice(int(rows[0]), int(rows[-1]) + 1), slice(int(cols[0]), int(cols[-1]) + 1)
+    if not bool(on[:, r, c].all()):
+        raise ValueError("the images' content does not fill one common rectangle of grid cells: the grid calibration "
+                         "would have to mask cells inside pysaliency's module (not supported)")
+    return r, c
+
+
+def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: float, maxiter: int = 1000):
+    """pysaliency's Kümmerer et al. (PNAS 2015) saliency-map conversion, fitted on conditional maps: one
+    (map, next fixation) pair per scored fixation instead of pysaliency's (static map, all fixations) per image.
+    Everything else is pysaliency's, unchanged (Jonathan 2026-12-07): ``SaliencyMapProcessing`` with its defaults
+    (target density, values logdensity, 20 nonlinearity and 12 centre-bias values), the SLSQP fit with its
+    constraints (``_optimize_saliency_map_processing``), the input normalised to 0..1 by ONE global min / max (as
+    ``optimize_saliency_map_conversion`` passes to ``NormalizedSaliencyMapModel``), and the image average
+    (each image weighs one; ``average='image'``). ``sal`` [N, H, W] the maps (density per cell, content cells only),
+    ``cell_rc`` [N, 2] the next fixation's (row, col), ``image`` [N] image ids, ``blur_cells`` pysaliency's
+    initial blur (20 px) in cells. Returns ``(module, smin, smax)``; the module holds the fitted parameters."""
+    from pysaliency.saliency_map_conversion_torch import SaliencyMapProcessing, _optimize_saliency_map_processing
+    smin, smax = float(sal.min()), float(sal.max())
+    x = ((sal - smin) / (smax - smin)).clamp(0, 1).float()
+    mask = torch.zeros_like(x)
+    mask[torch.arange(len(x)), cell_rc[:, 0], cell_rc[:, 1]] = 1.0
+    _, inv, counts = torch.unique(image, return_inverse=True, return_counts=True)
+    weight = (1.0 / counts[inv].double()).float()  # image average: the fixations of one image share weight one
+    smp = SaliencyMapProcessing(nonlinearity_target="density", nonlinearity_values="logdensity", num_nonlinearity=20,
+                                num_centerbias=12, blur_radius=blur_cells).to(x.device)
+    batch = {"fixation_mask": mask, "weight": weight.to(x.device), "prediction_0000": x}
+    with torch.enable_grad():
+        _optimize_saliency_map_processing(smp, [batch], method="SLSQP", maxiter=maxiter,
+                                          minimize_options={"iprint": 0, "disp": False})
+    smp.eval()
+    return smp, smin, smax
+
+
+@torch.no_grad()
+def calibrated_log_probs(smp, smin: float, smax: float, sal: Tensor) -> Tensor:
+    """[N, H, W] log probability per cell of the calibrated maps (pysaliency's module, frozen)."""
+    x = ((sal - smin) / (smax - smin)).clamp(0, 1).float()
+    return smp(x[:, None])[:, 0]
+
+
+def _calib_job(j: dict) -> dict[str, float]:
+    """One calibration (CPU, one thread): pysaliency's conversion (:func:`fit_calibration`) fitted on the ``fit`` maps
+    (human TRAIN part), frozen, applied to the ``score`` maps (valid part). ``ig_cal_<s>``: the IG over the centre
+    bias (bits/fix, image-averaged) of the calibrated score maps."""
+    torch.set_num_threads(1)
+    f, sc = j["fit"], j["score"]
+    smp, smin, smax = fit_calibration(f["sal"], f["rc"], f["img"], blur_cells=f["blur"])
+    lp = calibrated_log_probs(smp, smin, smax, sc["sal"])
+    lp_cell = lp[torch.arange(len(lp)), sc["rc"][:, 0], sc["rc"][:, 1]]
+    return {f"ig_cal_{sc['s']}": _image_average((lp_cell - sc["cb_lp"]) / math.log(2), sc["img"])}
+
+
 @dataclass
 class HumanEval:
     """The cached human subset, ready to score a live policy. ``max_fixations``: glimpses per teacher-forced episode
@@ -202,6 +414,8 @@ class HumanEval:
     batch_size: int = 64
     seed: int = 0
     _maps: dict = field(default_factory=dict, repr=False)
+    _pending: list = field(default_factory=list, repr=False)
+    _fit_inputs: dict | None = field(default=None, repr=False)
 
     @classmethod
     def load(cls, path: Path, *, task: Any, device: torch.device, **kw) -> HumanEval:
@@ -225,7 +439,7 @@ class HumanEval:
         if g not in self._maps:
             d = self.data
             self._maps[g] = {"frac": _pool(d["frac"], g)} | {
-                s: {"cb": _pool(d["sets"][s]["cb"], g), "human": _pool(d["sets"][s]["human"], g)} for s in SETS}
+                s: {"cb": _pool(d["sets"][s]["cb"], g), "human": _pool(d["sets"][s]["human"], g)} for s in d["sets"]}
         return self._maps[g]
 
     def _batch(self, s: str, rows: Tensor) -> dict:
@@ -250,13 +464,68 @@ class HumanEval:
             joint.scorer.eval()
             ep = PolicyEpisode(task=task, model=model, joint=joint, device=self.device,
                                amp=getattr(task.cfg, "amp", True))
-            gen = torch.Generator(device=self.device).manual_seed(self.seed)
-            out = {}
-            for s in SETS:
-                out |= self._score_set(ep, s, gen, clamp_to_content)
-            return out
+            patcher = getattr(getattr(model, "canvit", model), "patcher", None)
+            names = (list(patcher.retina_names) if getattr(patcher, "n_retinas", 1) > 1
+                     and getattr(patcher, "fixed_retina", None) is None else None)
+            self._pending = []
+            t0 = time.perf_counter()
+            if names is None:
+                out = self._score_all(ep, clamp_to_content)
+                t1 = time.perf_counter()
+                self._run_calibrations()
+                return out | self._timing(t0, t1)
+            per: dict[str, dict[str, float]] = {}  # every retina, as the search val does (--cfg.retina all)
+            try:
+                for i, name in enumerate(names):
+                    patcher.set_retinas(i)
+                    per[name] = self._score_all(ep, clamp_to_content)
+            finally:
+                patcher.set_retinas(None)
+            t1 = time.perf_counter()
+            self._run_calibrations()
+            timing = self._timing(t0, t1)
+            keys = set.intersection(*(set(v) for v in per.values()))
+            out = {k: sum(v[k] for v in per.values()) / len(per) for k in sorted(keys)}
+            return out | {f"{name}/{k}": v for name, d in per.items() for k, v in d.items()} | timing
         finally:
             restore()
+
+    def _timing(self, t0: float, t1: float) -> dict[str, float]:
+        """Seconds in the episodes (GPU: teacher-forced maps + own scanpaths, every retina) and in the calibration
+        fits (CPU) of this call; only for a cache with calibration (train subset)."""
+        if not any("role" in S for S in self.data["sets"].values()):
+            return {}
+        return {"episodes_seconds": t1 - t0, "calibration_seconds": time.perf_counter() - t1}
+
+    def _run_calibrations(self) -> None:
+        """Fit every queued calibration (one per set and retina) and add its keys to the dict it came from. On CPU:
+        pysaliency's SLSQP converges there in ~150 evaluations (~11 s for 950 maps of 20 x 32), while on a GPU float32
+        makes it thrash (6,705 evaluations, 98 s, measured 2026-12-07). Several fits run in parallel spawned processes
+        (CPU tensors only; the children never touch CUDA)."""
+        jobs, self._pending = self._pending, []
+        if not jobs:
+            return
+        n = min(len(jobs), len(os.sched_getaffinity(0)))
+        if n <= 1:
+            results = [_calib_job(j) for _, j in jobs]
+        else:
+            import multiprocessing as mp
+            # spawn, not fork: after the training step's backward, autograd's threads make a forked child unsafe
+            # (RuntimeError "Unable to handle autograd's threading in combination with fork-based multiprocessing")
+            with mp.get_context("spawn").Pool(n) as pool:
+                results = pool.map(_calib_job, [j for _, j in jobs], chunksize=1)
+        for (out, _), r in zip(jobs, results):
+            out.update(r)
+
+    def _score_all(self, ep, clamp) -> dict[str, float]:
+        gen = torch.Generator(device=self.device).manual_seed(self.seed)
+        out: dict[str, float] = {}
+        self._fit_inputs = None
+        for s in sorted(self.data["sets"], key=lambda k: self.data["sets"][k].get("role") != "calibration"):
+            res = self._score_set(ep, s, gen, clamp)
+            self._pending = [(out if d is res else d, j) for d, j in self._pending]  # its calibration lands in `out`
+            out |= res
+        return out
 
     def _score_set(self, ep, s: str, gen: torch.Generator, clamp) -> dict[str, float]:
         S, deg_of = self.data["sets"][s], self.data["deg_per_unit"]
@@ -266,6 +535,9 @@ class HumanEval:
             K = len(COCO_SEARCH18_CLASSES)
         n = min(self.max_fixations, S["fix"].shape[1] - 1)
         ig, ll, H, img_of, amp, amp_h = [], [], [], [], [], []
+        role = S.get("role")  # fit/score caches: "calibration" (maps only) or "score" (+ calibrated IG, rho, W1)
+        extra = role == "score"
+        lp_all, cell_all, cb_all, own_all = [], [], [], []
         maps = None
         # the cue mixture runs the scorer for all K cues: a quarter of the batch (the search head is skipped)
         for rows in torch.arange(len(S["image"])).split(max(1, self.batch_size // 4) if K else self.batch_size):
@@ -283,10 +555,16 @@ class HumanEval:
             cb = maps[s]["cb"][b["img"]].to(self.device)
             valid = torch.arange(1, n + 1, device=self.device)[None] < S["length"][rows].to(self.device)[:, None]
             ig.append(((lp - cb.log().gather(-1, cells)) / math.log(2))[valid])
+            if role is not None:
+                lp_all.append(logp[valid])
+                cell_all.append(cells[valid])
+                cb_all.append(cb.log().gather(-1, cells)[valid])
             ll.append(((lp - frac.log().gather(-1, cells)) / math.log(2))[valid])
+            img_of.append(b["img"].to(self.device)[:, None].expand_as(valid)[valid])
+            if role == "calibration":  # the calibration part needs the teacher-forced maps only
+                continue
             p = logp.exp()
             H.append(-(p * logp.nan_to_num(0.0, neginf=0.0)).sum(-1)[valid])
-            img_of.append(b["img"].to(self.device)[:, None].expand_as(valid)[valid])
             # the policy's own scanpaths, from the same density at temperature 1
             m = self.sample_fixations
 
@@ -296,18 +574,47 @@ class HumanEval:
                 c = (torch.arange(g, device=self.device, dtype=torch.float32) + 0.5) * (2.0 / g) - 1.0
                 return clamp(torch.stack([c[idx % g], c[idx // g]], -1), b["content"])
             own = ep._episode(b, m, draw, all_cues=K, heatmap=False)[1]
+            if extra:
+                own_all.append(own.float())
             d = deg_of[b["img"]].to(self.device)[:, None]
             amp.append(((own[:, 1:] - own[:, :-1]).norm(dim=-1) * d).flatten())
             hf = b["fix"][:, :m]
             ok = torch.arange(1, m, device=self.device)[None] < S["length"][rows].to(self.device)[:, None]
             amp_h.append(((hf[:, 1:] - hf[:, :-1]).norm(dim=-1) * d)[ok])
+        g = int(round(maps["frac"].shape[-1] ** 0.5))
+        if role == "calibration":
+            self._fit_inputs = self._calibration_inputs(torch.cat(lp_all), torch.cat(cell_all), torch.cat(img_of), maps, g)
+            return {}
         ig, ll, H, img_of = (torch.cat(v) for v in (ig, ll, H, img_of))
         hum = maps[s]["human"]
         used = torch.unique(S["image"])
         Hh = -(hum[used] * hum[used].clamp_min(1e-30).log()).sum(-1)
-        return {f"ig_{s}": _image_average(ig, img_of), f"ll_{s}": _image_average(ll, img_of),
-                f"entropy_{s}": float(H.mean()), f"entropy_human_{s}": float(Hh.mean()),
-                f"sacc_len_{s}": float(torch.cat(amp).mean()), f"sacc_len_human_{s}": float(torch.cat(amp_h).mean())}
+        out = {f"ig_{s}": _image_average(ig, img_of), f"ll_{s}": _image_average(ll, img_of),
+               f"entropy_{s}": float(H.mean()), f"entropy_human_{s}": float(Hh.mean()),
+               f"sacc_len_{s}": float(torch.cat(amp).mean()), f"sacc_len_human_{s}": float(torch.cat(amp_h).mean())}
+        if not extra:
+            return out
+        if self._fit_inputs is None:
+            raise ValueError("a fit/score cache scores its 'tp' part with a calibration fitted on its 'fit' part: missing")
+        score = self._calibration_inputs(torch.cat(lp_all), torch.cat(cell_all), img_of, maps, g)
+        score |= {"cb_lp": torch.cat(cb_all).cpu(), "ig": ig.cpu(), "s": s}
+        self._pending.append((out, {"fit": self._fit_inputs, "score": score}))  # fitted in __call__
+        st = saccade_stats(torch.cat(own_all).cpu(), S["fix"][:, :self.sample_fixations], S["length"], S["bbox"],
+                           2.0 / g)
+        out.update({f"{k}_{s}": v for k, v in st.items()})  # in place: the queued calibration refers to `out`
+        return out
+
+    def _calibration_inputs(self, logp: Tensor, cell: Tensor, img: Tensor, maps: dict, g: int) -> dict:
+        """The policy's maps as density per content cell, the next fixations' (row, col) in the content cells, image
+        ids and pysaliency's initial blur, as CPU tensors (for :func:`_calib_job`)."""
+        r, c = _content_box(maps["frac"], g)
+        frac = maps["frac"].to(logp.device)[img]
+        sal = (logp.exp() / frac.clamp_min(1e-12)).reshape(-1, g, g)[:, r, c]  # density per cell, content only
+        rc = torch.stack([cell // g - r.start, cell % g - c.start], -1)
+        if bool(((rc < 0) | (rc[:, :1] >= sal.shape[1]) | (rc[:, 1:] >= sal.shape[2])).any()):
+            raise ValueError("a human fixation's cell lies outside the content cells")
+        blur = 20.0 * sal.shape[2] / float(self.data["hw"][0][1])  # pysaliency's initial 20 px, in content cells
+        return {"sal": sal.detach().cpu(), "rc": rc.cpu(), "img": img.cpu(), "blur": blur}
 
     @staticmethod
     def _logp(scores: Tensor, logfrac: Tensor, K: int) -> Tensor:
@@ -351,8 +658,16 @@ class BuildConfig:
     """The training scene (search: ``SearchConfig.scene_size``)."""
     display_frame: str = "1680x1050"
     """The run task's ``display_frame`` (search: 1680x1050; distill/ade20k/in1k: scene)."""
+    part: str = "validation"
+    """``validation``: the original cache (COCO-Search18 TP / TA + COCO-FreeView validation, ``build``).
+    ``fit_score``: the training-time cache of Jonathan's decisions (12-07/08; ``build_fit_score``): scored on
+    COCO-Search18 split1 VALID target present, the calibration fitted on split1 TRAIN target present."""
     n_images: int = 12
-    """Images per COCO-Search18 condition (each with ~10 COCO-Search18 and ~10 FreeView scanpaths)."""
+    """``validation``: images per COCO-Search18 condition (each with ~10 COCO-Search18 and ~10 FreeView scanpaths)."""
+    n_stimuli: int = 100
+    """``fit_score``: stimuli (distinct pictures) per part."""
+    per_stimulus: int = 5
+    """``fit_score``: scanpaths per stimulus (100 x 5 = 500 per part)."""
     seed: int = 0
     data_location: Path | None = None
     """pysaliency's dataset location; default $SCANPATH_DATA_DIR."""
@@ -372,6 +687,16 @@ def main(argv: list[str] | None = None) -> None:
     c = tyro.cli(BuildConfig, args=argv)
     loc = c.data_location or Path(os.environ["SCANPATH_DATA_DIR"])
     fits = c.fit_dir or Path(os.environ["LOGS_DIR"]) / "scanpath_eval" / "baselines"
+    if c.part == "fit_score":
+        fit = json.loads((fits / "centre_bias_fit_coco_search18.json").read_text())
+        cache = build_fit_score(load_dataset("coco_search18", "train", location=loc),
+                                load_dataset("coco_search18", "validation", location=loc), fit=fit,
+                                scene=c.scene_size, frame=parse_display_frame(c.display_frame),
+                                n_stimuli=c.n_stimuli, per_stimulus=c.per_stimulus, seed=c.seed)
+        c.out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(cache, c.out)
+        log.info("wrote %s", c.out)
+        return
     fit = {d: json.loads((fits / f"centre_bias_fit_{d}.json").read_text()) for d in ("coco_search18", "coco_freeview")}
     cache = build(load_dataset("coco_search18", "validation", location=loc),
                   load_dataset("coco_freeview", "validation", location=loc), fit_cs18=fit["coco_search18"],
@@ -385,4 +710,5 @@ def main(argv: list[str] | None = None) -> None:
 if __name__ == "__main__":
     main()
 
-__all__ = ["BuildConfig", "HumanEval", "build", "main"]
+__all__ = ["BuildConfig", "HumanEval", "build", "build_fit_score", "calibrated_log_probs", "fit_calibration", "main",
+           "saccade_stats"]

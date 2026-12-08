@@ -12,7 +12,8 @@ import torch
 from canvit.harness.run import RunSettings, run
 from canvit.scanpath.data import letterbox_geometry, parse_display_frame
 from canvit.scanpath.models import grid_log_density
-from canvit.scanpath.online import SETS, HumanEval, build
+from canvit.scanpath.online import (SETS, HumanEval, build, build_fit_score, calibrated_log_probs, fit_calibration,
+                                     saccade_stats)
 from canvit.scanpath.tests.test_canvit_models import _episode, _in1k_episode
 from canvit.search.tests.test_search_task import _cfg, _rl, _TinyTask
 
@@ -137,3 +138,122 @@ def test_human_eval_every_must_be_a_multiple_of_eval_every(fake_cs18, cache):
     root, _ = fake_cs18
     with pytest.raises(ValueError, match="multiple"):
         _run(_TinyTask(_cfg(root), rl=_rl()), human_eval_every=3, human_eval_data=cache)
+
+
+# --- the training-time cache (c2, 2026-12-07/08): scored on VALID target present, calibrated on TRAIN ------------
+
+@pytest.fixture(scope="module")
+def fs_cache(fake_search, tmp_path_factory):
+    st, ft, sv, fv = fake_search  # train 8 / val 4 stimuli, the even ones target present, 3 scanpaths each
+    frame = parse_display_frame(_TinyTask.display_frame)
+    data = build_fit_score((st, ft), (sv, fv), fit=FIT, scene=224, frame=frame, n_stimuli=2, per_stimulus=3, seed=0)
+    path = tmp_path_factory.mktemp("online_fs") / "human_fit_score.pt"
+    torch.save(data, path)
+    return path, (st, ft), (sv, fv)
+
+
+def test_the_fit_score_cache_scores_valid_and_calibrates_on_train(fs_cache):
+    path, (st, ft), (sv, fv) = fs_cache
+    d = torch.load(path, weights_only=False)
+    assert set(d["sets"]) == {"tp", "fit"} and d["kind"] == "fit_score"
+    assert d["sets"]["tp"]["role"] == "score" and d["sets"]["fit"]["role"] == "calibration"
+
+    def tp_stimuli(fx):
+        sa = fx.scanpaths.scanpath_attributes
+        return set(np.unique(np.asarray(fx.scanpaths.n)[np.asarray(sa["target_present"]) == 1]).tolist())
+    for name, fx, part in (("tp", fv, "validation"), ("fit", ft, "train")):
+        S = d["sets"][name]
+        imgs = torch.unique(S["image"]).tolist()
+        assert {d["cs18_part"][i] for i in imgs} == {part}
+        assert {d["cs18_stimulus"][i] for i in imgs} <= tp_stimuli(fx)
+        c = d["content"][S["image"]]  # the target box lies on the image
+        assert (S["bbox"][:, 0] >= c[:, 0] - 1e-5).all() and (S["bbox"][:, 3] <= c[:, 3] + 1e-5).all()
+        assert torch.allclose(S["cb"][imgs].sum(-1), torch.ones(len(imgs)))
+
+
+def test_saccade_stats_on_known_scanpaths():
+    g = torch.Generator().manual_seed(0)
+    N = 50
+    start = torch.zeros(N, 2)
+    tgt = torch.rand(N, 2, generator=g) * 1.6 - 0.8
+    bbox = torch.cat([tgt - 0.05, tgt + 0.05], -1)
+    own = torch.stack([start, start + (tgt - start) * 0.5], 1)  # a saccade half way to the target
+    st = saccade_stats(own, own.clone(), torch.full((N,), 2), bbox, cell=2 / 32)
+    assert st["len_rho_t1"] == pytest.approx(1.0) and st["len_rho_human_t1"] == pytest.approx(1.0)
+    assert st["sacc_w1_t1"] == 0.0 and st["sacc_w1"] == 0.0
+    far = torch.stack([start, start + torch.tensor([1.0, 0.0])], 1)
+    assert saccade_stats(far, own, torch.full((N,), 2), bbox, cell=2 / 32)["sacc_w1"] > 0.1
+
+
+def _synthetic(n=600, h=10, w=16, seed=0, power=3.0):
+    """Maps x ~ U(0,1), next fixations drawn from p ~ x^power * (a centre bias): a known monotone transform."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.rand(n, h, w, generator=g)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, h), torch.linspace(-1, 1, w), indexing="ij")
+    cb = torch.exp(-(xx ** 2 + yy ** 2))
+    p = (x ** power * cb).reshape(n, -1)
+    p = p / p.sum(1, keepdim=True)
+    k = torch.multinomial(p, 1, generator=g).squeeze(1)
+    return x, torch.stack([k // w, k % w], -1), torch.arange(n) // 3, p
+
+
+def test_the_calibration_recovers_a_known_monotone_transform():
+    x, rc, img, p = _synthetic()
+    smp, smin, smax = fit_calibration(x, rc, img, blur_cells=0.4)
+    lp = calibrated_log_probs(smp, smin, smax, x)[torch.arange(len(x)), rc[:, 0], rc[:, 1]]
+    true = p.log()[torch.arange(len(x)), rc[:, 0] * x.shape[2] + rc[:, 1]]
+    raw = (x / x.sum((1, 2), keepdim=True)).log()[torch.arange(len(x)), rc[:, 0], rc[:, 1]]
+    assert float(lp.mean()) > float(raw.mean()) + 0.2  # calibration helps a lot here
+    assert float(lp.mean()) == pytest.approx(float(true.mean()), abs=0.1)  # and gets close to the truth (nats)
+
+
+def test_the_calibrated_score_ignores_a_monotone_change_of_the_maps():
+    """What the metric exists for: a sharper or flatter readout of the SAME ranking scores the same."""
+    x, rc, img, _ = _synthetic(seed=1)
+    out = []
+    for m in (x, x ** 3):
+        smp, smin, smax = fit_calibration(m, rc, img, blur_cells=0.4)
+        out.append(float(calibrated_log_probs(smp, smin, smax, m)[torch.arange(len(m)), rc[:, 0], rc[:, 1]].mean()))
+    assert out[0] == pytest.approx(out[1], abs=0.03)
+
+
+def test_the_fit_equals_pysaliencys_conversion_on_static_maps(fake_search):
+    """For a model WITHOUT history (one static map per image) our fit over (map, fixation) pairs is pysaliency's
+    optimize_saliency_map_conversion: the same log-likelihood, on the device pysaliency picks. (Blur below a pixel
+    barely changes the likelihood, so its sigma is not identifiable and is not compared; on another device SLSQP
+    takes another path, measured -0.03 nats on CPU vs GPU.)"""
+    from pysaliency.saliency_map_conversion_torch import optimize_saliency_map_conversion
+    _, _, sv, fv = fake_search
+    model = pysaliency.GaussianSaliencyMapModel(width=0.3)
+    ref = optimize_saliency_map_conversion(model, sv, fv, blur_radius=2.0, minimize_options={"iprint": 0, "disp": False})
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # as pysaliency's own fit
+    maps = torch.stack([torch.from_numpy(model.saliency_map(sv.stimuli[n])).float() for n in fv.n]).to(dev)
+    rc = torch.stack([torch.from_numpy(np.asarray(fv.y_int)), torch.from_numpy(np.asarray(fv.x_int))], -1).long().to(dev)
+    smp, smin, smax = fit_calibration(maps, rc, torch.from_numpy(np.asarray(fv.n)).to(dev), blur_cells=2.0)
+    lp = calibrated_log_probs(smp, smin, smax, maps)[torch.arange(len(maps)), rc[:, 0], rc[:, 1]]
+    assert float(lp.double().mean()) == pytest.approx(float(np.mean(ref.log_likelihoods(sv, fv))), abs=1e-3)
+
+
+def test_the_human_eval_scores_valid_with_a_calibration_fitted_on_train(fake_cs18, fs_cache):
+    path = fs_cache[0]
+    ep = _episode(fake_cs18[0])
+    he = _eval(path, ep.task, max_fixations=3)
+    got = he(task=ep.task, model=ep.model, joint=ep.joint)
+    for k in ("ig_tp", "ig_cal_tp", "len_rho_t1_tp", "len_rho_human_t1_tp", "sacc_w1_tp", "episodes_seconds",
+              "calibration_seconds"):
+        assert k in got and np.isfinite(got[k]), k
+    assert not any(k.endswith("_fit") for k in got)  # the calibration part is never scored itself
+
+
+def test_queued_calibrations_in_parallel_processes_equal_the_direct_fit(fs_cache):
+    """Several retinas: their fits run in spawned CPU processes; each result equals the fit run directly."""
+    from canvit.scanpath.online import _calib_job
+    x, rc, img, _ = _synthetic(n=120, h=6, w=8)
+    jobs = [{"fit": dict(sal=x ** p, rc=rc, img=img, blur=0.4),
+             "score": dict(sal=x ** p, rc=rc, img=img, cb_lp=torch.zeros(len(x)), s=s)} for s, p in (("a", 1.0), ("b", 2.0))]
+    he = HumanEval(data=torch.load(fs_cache[0], weights_only=False), device=torch.device("cpu"))
+    outs = [{}, {}]
+    he._pending = [(o, j) for o, j in zip(outs, jobs)]
+    he._run_calibrations()
+    for o, j in zip(outs, jobs):
+        assert o == pytest.approx(_calib_job(j)) and set(o) == {f"ig_cal_{j['score']['s']}"}
