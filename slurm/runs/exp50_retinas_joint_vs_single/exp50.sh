@@ -34,8 +34,9 @@ N_JOBS=$(( (MAX_STEPS + STEPS_PER_JOB - 1) / STEPS_PER_JOB ))
 ARRAY="${ARRAY:-0-${N_JOBS}%1}"          # one spare task: resumes after a time limit, else exits at once
 # smoke 17845481 (A100 80 GB, bf16): train 0.77-0.82 s/step in both arms; val joint (15 retinas) ~170 s warm / 450 s cold,
 # single ~11 s / 45 s; start-up ~3 min. Per 2,500-step task: joint ~0.95 h, single ~0.65 h; + human eval (3 per task at
-# N=1000): joint ~+0.2 h, single ~+0.02 h -> joint ~1.15 h, single ~0.67 h in --time 1:30 / 1:00
-if [ "$ARM" = joint ]; then TIME="${TIME:-01:30:00}"; else TIME="${TIME:-01:00:00}"; fi
+# N=1000): hook smoke 17850140 (A100 40 GB): joint 403 s cold / 259 s, single 105 s cold / 22 s -> per task joint
+# ~1.2 h, single ~0.7 h in --time 1:45 / 1:00
+if [ "$ARM" = joint ]; then TIME="${TIME:-01:45:00}"; else TIME="${TIME:-01:00:00}"; fi
 MEM=64G
 NGPU=1                        # search is single-GPU only
 TASK=search
