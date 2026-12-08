@@ -257,3 +257,47 @@ def test_queued_calibrations_in_parallel_processes_equal_the_direct_fit(fs_cache
     he._run_calibrations()
     for o, j in zip(outs, jobs):
         assert o == pytest.approx(_calib_job(j)) and set(o) == {f"ig_cal_{j['score']['s']}"}
+
+
+@pytest.fixture(scope="module")
+def cs18_prototype_release(tmp_path_factory):
+    """The visual-prompt tables PrototypePrompts reads, with vp_test boxes for every COCO-Search18 category."""
+    import pandas as pd
+
+    from canvit.search.data import COCO_SEARCH18_CLASSES
+    root = tmp_path_factory.mktemp("vp_release")
+    g = np.random.default_rng(0)
+    n = 2 * len(COCO_SEARCH18_CLASSES)
+    np.save(root / "vp_features.npy", g.normal(size=(n, 14, 768)).astype(np.float16))
+    pd.DataFrame({"vp_idx": np.arange(n), "box_id": [f"src|ann:{i}" for i in range(n)],
+                  "coverage": [g.random(14).astype(np.float32) for _ in range(n)]}).to_parquet(root / "vp_boxes.parquet")
+    pd.DataFrame({"category": [c for c in COCO_SEARCH18_CLASSES for _ in range(2)], "vp_idx": np.arange(n)}
+                 ).to_parquet(root / "vp_test.parquet")
+    return root
+
+
+@pytest.mark.parametrize("share", [0.5, 1.0])
+def test_a_prompt_cued_model_is_scored_per_prompt_type(fake_cs18, fs_cache, cs18_prototype_release, share):
+    """Prompt-cued search: one set of keys per prompt type it validates (text/..., visual/...), each with its own
+    calibration; text uses the category name, visual its average picture cue (the release's vp_test); the two
+    differ. A type's numbers do not depend on the other type running (sampling seeded per type)."""
+    from dataclasses import replace
+
+    from canvit.scanpath.tests.test_canvit_models import _prompt_episode
+    ep = _prompt_episode(visual_share=share)
+    ep.task.cfg = replace(ep.task.cfg, release_dir=cs18_prototype_release)
+    he = _eval(fs_cache[0], ep.task, max_fixations=3)
+    got = he(task=ep.task, model=ep.model, joint=ep.joint)
+    types = ["text", "visual"] if share == 0.5 else ["visual"]
+    for ty in types:
+        for k in ("ig_tp", "ig_cal_tp", "len_rho_t1_tp", "sacc_w1_tp"):
+            assert np.isfinite(got[f"{ty}/{k}"]), (ty, k)
+    assert not any(k.startswith("ig") for k in got)  # no unprefixed score keys
+    assert ("text/ig_tp" in got) == (share == 0.5)
+    if share == 0.5:
+        assert got["text/ig_tp"] != got["visual/ig_tp"]
+        alone = _prompt_episode(visual_share=1.0)
+        alone.task.cfg = replace(alone.task.cfg, release_dir=cs18_prototype_release)
+        solo = _eval(fs_cache[0], alone.task, max_fixations=3)(task=alone.task, model=alone.model, joint=alone.joint)
+        for k in ("visual/ig_tp", "visual/ig_cal_tp", "visual/sacc_w1_tp"):
+            assert solo[k] == pytest.approx(got[k], abs=1e-6), k

@@ -132,7 +132,9 @@ class PolicyEpisode:
         """The scorer's FiLM input for ``cue`` [N], built by the search task's own conditioning hook (cue
         embedding, plus the beta features of a beta-conditioned policy), so it matches the trained scorer."""
         beta = self.resolved_saccade_beta()
-        rows = None if beta is None else torch.full((len(cue),), beta, device=cue.device)
+        n = cue.vec.shape[0] if hasattr(cue, "vec") else len(cue)  # a prompt (prompt.Prompt) or class indices
+        dev = cue.vec.device if hasattr(cue, "vec") else cue.device
+        rows = None if beta is None else torch.full((n,), beta, device=dev)
         return self.task._policy_cond(self.model, cue, rows)
 
     def _amp(self):
@@ -158,19 +160,27 @@ class PolicyEpisode:
 
         ``heatmap=False`` (search): skip the task head, so only ``policy`` is returned. The policy maps and the
         centres are unchanged (the head reads the state, never writes it); with ``all_cues`` the head is the
-        dominant cost (online human alignment, sampling)."""
+        dominant cost (online human alignment, sampling).
+
+        ``batch["cue"]`` may be a ``search.prompt.Prompt`` (a prompt-cued search model: text or visual prompt):
+        the scorer's ``cond`` is built from it and every backbone step runs conditioned on it
+        (``search.task.prompt_context``), as in the search val's rollout."""
         from canvit.harness.rollout.engine import _to_vp
         from canvit.harness.rollout.eval_viewpoints import deploy_selector
         from canvit.harness.rollout.viewpoint import ViewpointType
-        from canvit.search.task import _canvas_hidden
+        from canvit.search.prompt import Prompt
+        from canvit.search.task import _canvas_hidden, prompt_context
 
         model, images, cue = self.model, batch["image"], batch["cue"]
         B, cg = images.shape[0], self.task.canvas_grid(model)
         backbone = getattr(model, "canvit", model)  # task wrappers hold it; distill's model IS the backbone
+        prompted = isinstance(cue, Prompt)
         if all_cues:
-            assert self.is_search, "all_cues is for search models"
+            assert self.is_search and not prompted, "all_cues is for class-cued search models"
             cue = torch.zeros_like(cue)
-        if self.is_search and (cue < 0).any():
+        if prompted and heatmap:
+            raise ValueError("a prompt cue is supported with heatmap=False only (the policy's maps)")
+        if self.is_search and not prompted and (cue < 0).any():
             raise ValueError("a search model needs a cue on every trial; this dataset has free-viewing trials")
         if self.joint is None and not self.is_search:
             raise ValueError("no policy loaded: only a search model has a policy-free readout (heatmap)")
@@ -214,7 +224,7 @@ class PolicyEpisode:
             centres.append(vp.centers.flip(-1).float())
             if state is None:
                 state = model.init_state(batch_size=B, canvas_grid_size=cg)
-            with self._amp():
+            with self._amp(), prompt_context(model, cue):
                 state = backbone(image=images, state=state, viewpoint=vp).state
             if heatmap and all_cues:
                 hidden = _canvas_hidden(model, state, cg).float().repeat_interleave(all_cues, 0)

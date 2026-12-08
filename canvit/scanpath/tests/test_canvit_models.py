@@ -407,3 +407,70 @@ def test_sharded_predictions_equal_the_unsharded_run(fake_cs18, fake_search, tmp
         assert np.allclose(merged.logits[k], v, atol=1e-5)  # batch composition differs between the runs
     with pytest.raises(ValueError, match="overlap"):
         GridScanpathModel.load(paths[0], paths[0])
+
+
+def _prompt_episode(**prompt):
+    """A tiny prompt-cued search model (AdaLN + 2x2 prompt tokens, both randomised so the prompt matters) with a
+    random policy."""
+    from canvit.search.tests.test_prompt_task import _cfg as _pcfg
+    from canvit.search.tests.test_prompt_task import _TinyPromptTask
+    task = _TinyPromptTask(_pcfg(**({"visual_share": 0.5, "tokens": "2x2"} | prompt)), rl=_rl())
+    model, _ = task.build_model(torch.device("cpu"))
+    torch.manual_seed(3)
+    for p in model.prompt.parameters():
+        p.data.normal_(0, 0.05)
+    model.eval()
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=CG,
+                              generator=torch.Generator().manual_seed(0))
+    for p in joint.scorer.parameters():
+        p.data.normal_(0, 0.5)
+    joint.scorer.eval()
+    return PolicyEpisode(task=task, model=model, joint=joint, device=torch.device("cpu"), amp=False)
+
+
+def _prompts(ep):
+    """A text prompt and a visual prompt for the same two trials (encoded ``search.prompt.Prompt``)."""
+    from canvit.search.task import resolve_cue
+    g = torch.Generator().manual_seed(4)
+    batch = {"present": torch.ones(B, dtype=torch.bool), "text": ["bottle", "tv"],
+             "vp_feat": torch.randn(B, 14, 768, generator=g), "vp_cov": torch.rand(B, 14, generator=g)}
+    return {ty: resolve_cue(ep.model, ep.task._cue_of(batch, torch.device("cpu"), ep.model, ty))
+            for ty in ("text", "visual")}
+
+
+def test_a_prompt_cued_policy_reproduces_its_deploy_rollout_under_the_prompt(fake_cs18, monkeypatch):
+    """A prompt cue (text or visual): forcing the policy's own choices reproduces the deploy rollout whose backbone
+    steps run conditioned on the prompt (``prompt_context``, as the search val) and whose scorer cond is the task's;
+    without the prompt on the backbone the scores differ, and the two prompt types differ."""
+    from canvit.search.task import prompt_context
+    ep = _prompt_episode()
+    out = {}
+    for ty, prompt in _prompts(ep).items():
+        batch = _batch(torch.zeros(B, 3, 2))
+        scores = []
+        hook = ep.joint.scorer.register_forward_hook(lambda m, i, o: scores.append(o.detach().reshape(B, -1)))
+
+        def advance(vp, state, t):
+            if state is None:
+                state = ep.model.init_state(batch_size=B, canvas_grid_size=CG)
+            with prompt_context(ep.model, prompt):
+                return ep.model.canvit(image=batch["image"], state=state, viewpoint=vp).state
+        try:
+            taken = deploy_rollout_viewpoints(joint=ep.joint, advance=advance, t0_type=ViewpointType.FULL,
+                                              batch_size=B, device=torch.device("cpu"), n=3,
+                                              cond=lambda: ep.task._policy_cond(ep.model, prompt))
+        finally:
+            hook.remove()
+        batch["fix"], batch["cue"] = torch.stack([vp.centers.flip(-1) for vp in taken], 1), prompt
+        human = lambda t, sc: batch["fix"][:, t]  # noqa: E731,B023
+        forced = ep._episode(batch, 2, human, heatmap=False)[0]["policy"]
+        for t in range(2):
+            assert torch.equal(forced[:, t], scores[t])
+        with monkeypatch.context() as m:  # the same episode with the prompt kept off the backbone
+            m.setattr("canvit.search.task.prompt_context", lambda model, cue: model.prompt.use(None))
+            unprompted = ep._episode(batch, 2, human, heatmap=False)[0]["policy"]
+        assert not torch.allclose(unprompted[:, 1], forced[:, 1])  # the prompt reaches the backbone
+        out[ty] = forced
+    assert not torch.allclose(out["text"], out["visual"])
+    with pytest.raises(ValueError, match="heatmap=False"):
+        ep._episode(batch, 2, human)

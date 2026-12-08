@@ -398,14 +398,23 @@ def _calib_job(j: dict) -> dict[str, float]:
     smp, smin, smax = fit_calibration(f["sal"], f["rc"], f["img"], blur_cells=f["blur"])
     lp = calibrated_log_probs(smp, smin, smax, sc["sal"])
     lp_cell = lp[torch.arange(len(lp)), sc["rc"][:, 0], sc["rc"][:, 1]]
-    return {f"ig_cal_{sc['s']}": _image_average((lp_cell - sc["cb_lp"]) / math.log(2), sc["img"])}
+    return {f"{sc.get('prefix', '')}ig_cal_{sc['s']}": _image_average((lp_cell - sc["cb_lp"]) / math.log(2),
+                                                                       sc["img"])}
 
 
 @dataclass
 class HumanEval:
     """The cached human subset, ready to score a live policy. ``max_fixations``: glimpses per teacher-forced episode
     (fixations 1..max_fixations of each human scanpath are scored); ``sample_fixations``: length of the policy's own
-    scanpaths (the anchor + n - 1 chosen; default the search policy's trained horizon of 4 glimpses)."""
+    scanpaths (the anchor + n - 1 chosen; default the search policy's trained horizon of 4 glimpses).
+
+    A prompt-cued search model (``--cfg.prompt.cue prompt``) is scored once per prompt type it validates
+    (``SearchRunTask._eval_prompt_types``: text with a visual share < 1, visual with a share > 0), keys
+    ``text/<key>`` and ``visual/<key>`` (as the search val). The cue is the scanpath's COCO-Search18 category: text =
+    the plain category name (as the zero-shot COCO-Search18 val); visual = the category's average picture cue
+    (``release.PrototypePrompts`` over its ``vp_test`` boxes, ``coco_prototype_boxes``; as ``data._with_test_prompts``).
+    Each type has its own calibration (fitted on the train part's maps under that type's cue) and its own sampling
+    stream (seeded per type, so a type's numbers do not depend on which other types run)."""
 
     data: dict
     device: torch.device
@@ -416,6 +425,7 @@ class HumanEval:
     _maps: dict = field(default_factory=dict, repr=False)
     _pending: list = field(default_factory=list, repr=False)
     _fit_inputs: dict | None = field(default=None, repr=False)
+    _prototypes: Any = field(default=None, repr=False)
 
     @classmethod
     def load(cls, path: Path, *, task: Any, device: torch.device, **kw) -> HumanEval:
@@ -442,14 +452,35 @@ class HumanEval:
                 s: {"cb": _pool(d["sets"][s]["cb"], g), "human": _pool(d["sets"][s]["human"], g)} for s in d["sets"]}
         return self._maps[g]
 
-    def _batch(self, s: str, rows: Tensor) -> dict:
+    def _batch(self, s: str, rows: Tensor, ep: Any = None, prompt_type: str | None = None) -> dict:
         d, S = self.data, self.data["sets"][s]
         img = S["image"][rows]
         mean, std = (torch.tensor(v)[:, None, None] for v in (IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD))
         image = (d["images"][img].float() / 255 - mean) / std
         dev = self.device
-        return {"image": image.to(dev), "cue": S["cue"][rows].to(dev), "fix": S["fix"][rows].to(dev),
+        cue = S["cue"][rows].to(dev) if prompt_type is None else self._prompt(ep, S["cue"][rows], prompt_type)
+        return {"image": image.to(dev), "cue": cue, "fix": S["fix"][rows].to(dev),
                 "content": d["content"][img].to(dev), "hw": d["hw"][img], "img": img}
+
+    def _prompt(self, ep: Any, cue: Tensor, prompt_type: str):
+        """The encoded prompt (``search.prompt.Prompt``) of COCO-Search18 categories ``cue`` [B] for a prompt-cued
+        search model: the plain category name (text) or the category's average picture cue (visual)."""
+        from canvit.search.data import COCO_SEARCH18_CLASSES
+        from canvit.search.task import resolve_cue
+        names = [COCO_SEARCH18_CLASSES[int(c)] for c in cue]
+        batch: dict[str, Any] = {"present": torch.ones(len(names), dtype=torch.bool), "text": names}
+        if prompt_type == "visual":
+            if self._prototypes is None:
+                from canvit.search.release import PrototypePrompts, VisualPrompts, coco_prototype_boxes
+                rd = ep.task.cfg.release_dir
+                self._prototypes = PrototypePrompts(VisualPrompts(rd), coco_prototype_boxes(rd))
+            idx = [self._prototypes.index(n) for n in names]
+            if min(idx) < 0:
+                missing = sorted({n for n, i in zip(names, idx) if i < 0})
+                raise ValueError(f"no average picture cue for {missing}: the release's vp_test has no box of them")
+            vp = [self._prototypes.sample(i) for i in idx]
+            batch |= {k: torch.stack([v[k] for v in vp]) for k in ("vp_feat", "vp_cov")}
+        return resolve_cue(ep.model, ep.task._cue_of(batch, self.device, ep.model, prompt_type))
 
     @torch.no_grad()
     def __call__(self, *, task: Any, model: Any, joint: Any) -> dict[str, float]:
@@ -518,19 +549,27 @@ class HumanEval:
             out.update(r)
 
     def _score_all(self, ep, clamp) -> dict[str, float]:
-        gen = torch.Generator(device=self.device).manual_seed(self.seed)
+        types: list[str | None] = [None]
+        if ep.is_search and getattr(ep.task, "_prompt_mode", False):
+            types = list(ep.task._eval_prompt_types())
         out: dict[str, float] = {}
-        self._fit_inputs = None
-        for s in sorted(self.data["sets"], key=lambda k: self.data["sets"][k].get("role") != "calibration"):
-            res = self._score_set(ep, s, gen, clamp)
-            self._pending = [(out if d is res else d, j) for d, j in self._pending]  # its calibration lands in `out`
-            out |= res
+        for ty in types:
+            prefix = "" if ty is None else f"{ty}/"
+            gen = torch.Generator(device=self.device).manual_seed(self.seed)
+            self._fit_inputs = None
+            for s in sorted(self.data["sets"], key=lambda k: self.data["sets"][k].get("role") != "calibration"):
+                res = self._score_set(ep, s, gen, clamp, ty)
+                out |= {prefix + k: v for k, v in res.items()}
+                self._pending = [(out if d is res else d, j) for d, j in self._pending]  # calibration lands in `out`
         return out
 
-    def _score_set(self, ep, s: str, gen: torch.Generator, clamp) -> dict[str, float]:
+    def _score_set(self, ep, s: str, gen: torch.Generator, clamp, prompt_type: str | None = None
+                   ) -> dict[str, float]:
         S, deg_of = self.data["sets"][s], self.data["deg_per_unit"]
         K = 0
         if ep.is_search and s == "fv":
+            if prompt_type is not None:
+                raise ValueError("free viewing (set 'fv') has no cue; a prompt-cued model is scored on 'tp' only")
             from canvit.search.data import COCO_SEARCH18_CLASSES
             K = len(COCO_SEARCH18_CLASSES)
         n = min(self.max_fixations, S["fix"].shape[1] - 1)
@@ -541,7 +580,7 @@ class HumanEval:
         maps = None
         # the cue mixture runs the scorer for all K cues: a quarter of the batch (the search head is skipped)
         for rows in torch.arange(len(S["image"])).split(max(1, self.batch_size // 4) if K else self.batch_size):
-            b = self._batch(s, rows)
+            b = self._batch(s, rows, ep, prompt_type)
             human = b["fix"].nan_to_num(0.0)
             logits = ep._episode(b, n, lambda t, sc: clamp(human[:, t], b["content"]), all_cues=K,
                                  heatmap=False)[0]["policy"]
@@ -597,7 +636,8 @@ class HumanEval:
         if self._fit_inputs is None:
             raise ValueError("a fit/score cache scores its 'tp' part with a calibration fitted on its 'fit' part: missing")
         score = self._calibration_inputs(torch.cat(lp_all), torch.cat(cell_all), img_of, maps, g)
-        score |= {"cb_lp": torch.cat(cb_all).cpu(), "ig": ig.cpu(), "s": s}
+        score |= {"cb_lp": torch.cat(cb_all).cpu(), "ig": ig.cpu(), "s": s,
+                  "prefix": "" if prompt_type is None else f"{prompt_type}/"}
         self._pending.append((out, {"fit": self._fit_inputs, "score": score}))  # fitted in __call__
         st = saccade_stats(torch.cat(own_all).cpu(), S["fix"][:, :self.sample_fixations], S["length"], S["bbox"],
                            2.0 / g)
