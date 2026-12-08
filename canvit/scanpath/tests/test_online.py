@@ -301,3 +301,18 @@ def test_a_prompt_cued_model_is_scored_per_prompt_type(fake_cs18, fs_cache, cs18
         solo = _eval(fs_cache[0], alone.task, max_fixations=3)(task=alone.task, model=alone.model, joint=alone.joint)
         for k in ("visual/ig_tp", "visual/ig_cal_tp", "visual/sacc_w1_tp"):
             assert solo[k] == pytest.approx(got[k], abs=1e-6), k
+
+
+def test_a_cosine_map_model_is_scored(fake_cs18, fs_cache, cs18_prototype_release):
+    """--cfg.prompt.cosine-map: the policy reads the cosine map as a channel, so the human eval's own rollout hands
+    it the map (RolloutCtx.task_map); without it the selector refuses. Finite scores per prompt type."""
+    from dataclasses import replace
+
+    from canvit.scanpath.tests.test_canvit_models import _prompt_episode
+    ep = _prompt_episode(visual_share=0.5, cosine_map=True)
+    assert ep.joint.policy_selector.task_map
+    ep.task.cfg = replace(ep.task.cfg, release_dir=cs18_prototype_release)
+    got = _eval(fs_cache[0], ep.task, max_fixations=3)(task=ep.task, model=ep.model, joint=ep.joint)
+    for ty in ("text", "visual"):
+        for k in ("ig_tp", "ig_cal_tp", "len_rho_t1_tp", "sacc_w1_tp"):
+            assert np.isfinite(got[f"{ty}/{k}"]), (ty, k)

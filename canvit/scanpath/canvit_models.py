@@ -192,6 +192,10 @@ class PolicyEpisode:
         if self.joint is not None and self.is_search:
             embed = self._policy_cond
             ctx.cond = lambda: embed(cue)
+            if getattr(self.joint.policy_selector, "task_map", False):  # --cfg.prompt.cosine-map: the map channel
+                if not prompted:
+                    raise ValueError("a policy reading the cosine map needs a prompt cue")
+                ctx.task_map = self.task._map_fn(model, lambda: cue)
         out: dict[str, list[Tensor]] = ({"heatmap": []} if heatmap else {}) | (
             {"policy": []} if self.joint is not None else {})
         centres: list[Tensor] = []

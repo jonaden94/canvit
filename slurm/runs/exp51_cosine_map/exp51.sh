@@ -7,6 +7,8 @@
 # scene head in the backbone group (1e-5), (w_h, w_p, b_p) from the training fit (config default), and the
 # cosine baseline's metrics as the drift monitor (--cfg.prompt.eval-cosine-baseline: found_cos*, presence_auc_cos on
 # the current canvas). COCO-Search18 split1 valid at every val (cfg.eval_cs18, default on; keys cs18/...).
+# Smoke 17851182 (A100 3g.40gb slice of an 80 GB card, f628dfe): step 0 heatmap argmax = cosine argmax on every key;
+# 1.15 s/step on the slice; release val ~14 min on the slice, CS18 pass ~55 s.
 # Record: canvit_claude/canvit/search/zeroshot_improve/README.md (plan B, smoke, result).
 # Submit: SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
@@ -42,7 +44,9 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
  --opts.n-steps $STEPS_PER_JOB --opts.resume True --opts.amp-dtype bfloat16
  --cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5"
 ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.prompt.eval-cosine-baseline"
-EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS"
+# c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
+HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-data /mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/online_eval/cs18_fitscore_tp_100x5_s0.pt}"
+EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"
 cd /mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit
