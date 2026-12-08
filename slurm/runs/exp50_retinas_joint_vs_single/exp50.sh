@@ -9,8 +9,9 @@
 #       ARM=<retina>   that retina alone (e.g. cmf0.75_res65_cps6), for training and val
 # ENT=4.0|4.9 (PG entropy target; both sets, Jonathan 2026-12-07), SEED=1|2. Run name exp50-<arm>-e<ENT>-s<SEED>.
 # Record: canvit_claude/canvit/active_pretraining/exp50_retinas_joint_vs_single.md (smokes, cost, waves).
-# Human-likeness eval during training (c2, not merged yet): HUMANLIKE_ARGS="--opts.human-eval-every 1000
-#   --opts.human-eval-data <cache.pt>" (empty = off).
+# Human-likeness eval during training (c2, main 780d460; logging only, val/human/*): every 1000 steps for every arm
+#   (canvit_manager 2026-12-08), default below; HUMANLIKE_ARGS="" = off. A100 cost per eval (c2, smoke 17849575):
+#   joint 383 s cold / ~221 s, single 34 s / 22 s; needs >= 16 CPUs (pysaliency calibration workers).
 # Submit: ARM=joint ENT=4.0 SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp50_retinas_joint_vs_single/exp50.sh
 # PRINT_ARGS=1 ARM=... ENT=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these)
 set -euo pipefail
@@ -32,12 +33,13 @@ STEPS_PER_JOB="${STEPS_PER_JOB:-2500}"
 N_JOBS=$(( (MAX_STEPS + STEPS_PER_JOB - 1) / STEPS_PER_JOB ))
 ARRAY="${ARRAY:-0-${N_JOBS}%1}"          # one spare task: resumes after a time limit, else exits at once
 # smoke 17845481 (A100 80 GB, bf16): train 0.77-0.82 s/step in both arms; val joint (15 retinas) ~170 s warm / 450 s cold,
-# single ~11 s / 45 s; start-up ~3 min. Per 2,500-step task: joint ~0.95 h, single ~0.65 h -> --time with ~50 % margin
+# single ~11 s / 45 s; start-up ~3 min. Per 2,500-step task: joint ~0.95 h, single ~0.65 h; + human eval (3 per task at
+# N=1000): joint ~+0.2 h, single ~+0.02 h -> joint ~1.15 h, single ~0.67 h in --time 1:30 / 1:00
 if [ "$ARM" = joint ]; then TIME="${TIME:-01:30:00}"; else TIME="${TIME:-01:00:00}"; fi
 MEM=64G
 NGPU=1                        # search is single-GPU only
 TASK=search
-HUMANLIKE_ARGS="${HUMANLIKE_ARGS:-}"
+HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 1000 --opts.human-eval-data /mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/online_eval/cs18_fitscore_tp_100x5_s0.pt}"
 
 # === config (exp43's, 1:1, except backbone, retinas and reward) ===
 CFG_MODEL_REPO=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs/jon_exp38_multi_retina/exp38-add-retinas-1gpu-from270k-plus46-35-s1/checkpoints/step-167936.pt
