@@ -1,0 +1,61 @@
+#!/bin/bash
+# exp51 (row 15 plan B, Jonathan 2026-12-08): prompt-cued search with the zero-shot cosine map INSIDE the model.
+# Heatmap logits = FiLM head + w_h * c, presence = head + w_p * max(c) + b_p (one set per prompt type), the policy
+# reads c as one more channel; c = cos(scene head(CURRENT canvas), prompt raw vector). Everything trains (Jonathan:
+# one arm, nothing frozen): exp48-v5-vmix's recipe 1:1 (basic-v5, visual share 0.5, tokens 2x2, ft2a groups:
+# backbone + prompt modules 1e-5, heads + policy 4e-4; block 0 on math by default) + --cfg.prompt.cosine-map, the
+# scene head in the backbone group (1e-5), (w_h, w_p, b_p) from the training fit (config default), and the
+# cosine baseline's metrics as the drift monitor (--cfg.prompt.eval-cosine-baseline: found_cos*, presence_auc_cos on
+# the current canvas). COCO-Search18 split1 valid at every val (cfg.eval_cs18, default on; keys cs18/...).
+# Record: canvit_claude/canvit/search/zeroshot_improve/README.md (plan B, smoke, result).
+# Submit: SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
+# PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
+set -euo pipefail
+SEED="${SEED:?SEED}"
+RUN_GROUP=jon_exp51_cosine_map
+RUN_NAME=exp51-cosmap-v5-s$SEED
+LR=0.0004
+MAX_STEPS="${MAX_STEPS:-20000}"
+STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
+N_JOBS=$(( (MAX_STEPS + STEPS_PER_JOB - 1) / STEPS_PER_JOB ))
+ARRAY="${ARRAY:-0-${N_JOBS}%1}"          # one spare task: resumes after a time limit, else exits at once
+TIME="${TIME:-01:55:00}"                # exp48-v5-vmix: 0.79 s/step, tasks of 4000 in 1:50 (+ the CS18 val here)
+MEM="${MEM:-64G}"
+NGPU=1
+TASK=search
+CKPT=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs/jon_exp38_multi_retina/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
+RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v5
+[ -f "$CKPT" ] || { echo "REFUSING: $CKPT missing"; exit 1; }
+[ -f "$RELEASE/meta.json" ] || { echo "REFUSING: $RELEASE missing"; exit 1; }
+# exp48.sh COMMON + v5-vmix's ARM_ARGS, 1:1
+COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
+ --cfg.model-repo $CKPT --cfg.retina cmf0.75_res65_cps6 --cfg.seed $SEED
+ --cfg.batch-size 32 --cfg.eval-batch-size 32 --cfg.num-workers 12
+ --cfg.max-steps $MAX_STEPS --cfg.val-every 4000 --cfg.viz-every 2000 --cfg.log-every 20
+ --cfg.peak-lr $LR --cfg.weight-decay 0.0001 --cfg.warmup-steps 0 --cfg.lr-schedule constant --cfg.supervise every
+ --cfg.head-block-layers 3 --cfg.head-levels 3 --cfg.wandb-project $RUN_GROUP
+ --rl.block-layers 3 --rl.policy-levels 3 --rl.reward fractional --rl.reward-center running_mean
+ --rl.reward-scale running_std --rl.policy-lr $LR --rl.policy-weight-decay 0.0001 --rl.policy-betas 0.9 0.999
+ --rl.policy-warmup-steps 0 --rl.policy-warmup-frac 0
+ --rl.objective pg --rl.entropy-target 4.0 --rl.entropy-alpha-min 1e-6 --rl.entropy-alpha-max None
+ --rl.entropy-alpha-init None --rl.entropy-update per_rollout --rl.alpha-lr 0.01
+ --opts.n-steps $STEPS_PER_JOB --opts.resume True --opts.amp-dtype bfloat16
+ --cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5"
+ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.prompt.eval-cosine-baseline"
+EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS"
+[ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
+TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"
+cd /mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit
+mkdir -p "logs/$RUN_GROUP/$RUN_NAME/log"
+export TASK RUN_GROUP RUN_NAME NGPU EXTRA_ARGS TRAIN_COMMIT HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+sbatch \
+    --gpus-per-node=A100:$NGPU \
+    --ntasks-per-node=$NGPU \
+    ${QOS:+--qos=$QOS} \
+    --mem=$MEM \
+    --time=$TIME \
+    --array="$ARRAY" \
+    --output="logs/$RUN_GROUP/$RUN_NAME/log/job-%A_%a.log" \
+    --error="logs/$RUN_GROUP/$RUN_NAME/log/job-%A_%a.log" \
+    --export=ALL \
+    slurm/harness_train.sbatch
