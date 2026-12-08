@@ -15,6 +15,12 @@ CATEGORIES = ["bottle", "bowl", "car", "chair", "clock", "cup", "fork", "keyboar
 H, W = 1050, 1680
 
 
+@pytest.fixture(autouse=True)
+def _prototype_cache_in_tmp(tmp_path, monkeypatch):
+    """The release-val prototype cache (``release.prototype_cache_dir``) of every test in a temp dir, never ~/.cache."""
+    monkeypatch.setenv("CANVIT_PROTOTYPE_CACHE", str(tmp_path / "prototype_cache"))
+
+
 def _ta_record(name, task, subject, split):
     # The real TA JSON's field set (checked 2026-11-06): no bbox, condition "absent".
     return {"name": name, "subject": subject, "task": task, "condition": "absent", "X": [840.0],

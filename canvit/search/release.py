@@ -198,11 +198,54 @@ class PrototypePrompts:
     prompt is bit-identical to the "training-free baseline (average picture cue)" of row 11), the other cells the
     boxes' mean coverage. ``sample`` as ``VisualPrompts.sample``, but its index is the key's row in ``keys``."""
 
-    def __init__(self, vps: VisualPrompts, boxes: dict[str, np.ndarray]):
-        f = vps.features
-        _, self.n_cells, self.dim = f.shape
+    VERSION = 2  # bump when the formula changes: cached files of another version are rebuilt
+
+    def __init__(self, vps: VisualPrompts, boxes: dict[str, np.ndarray], *, cache_dir: Path | None = None):
+        """``cache_dir``: keep the built prototypes there (``prototype_cache_dir()``; building the release-val ones
+        reads ~477k boxes' features, ~400 s) under the hash of everything they are built from (``_input_hash``),
+        and load them instead of building when that file exists. None = always build."""
         self.keys = sorted(boxes)
         self.n_boxes = np.array([len(boxes[k]) for k in self.keys])
+        self._row = {k: i for i, k in enumerate(self.keys)}
+        path = None
+        if cache_dir is not None:
+            h = self._input_hash(vps, boxes)
+            path = Path(cache_dir) / f"prototypes-{h[:32]}.pt"
+            if path.exists():
+                c = torch.load(path, map_location="cpu", weights_only=True)
+                if c["hash"] != h or c["keys"] != self.keys:
+                    raise ValueError(f"{path}: cached prototypes for other inputs (hash or keys differ); delete it")
+                self.proto, self.cov = c["proto"], c["cov"]
+                self.n_cells, self.dim = self.proto.shape[1:]
+                log.info("visual prototypes loaded from %s", path)
+                return
+        self._build(vps, boxes)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp{os.getpid()}")  # concurrent tasks: each writes its own, the rename is atomic
+            torch.save({"hash": h, "keys": self.keys, "proto": self.proto, "cov": self.cov}, tmp)
+            os.replace(tmp, path)
+            log.info("visual prototypes cached in %s", path)
+
+    @classmethod
+    def _input_hash(cls, vps: VisualPrompts, boxes: dict[str, np.ndarray]) -> str:
+        """sha256 of the formula version, the release's meta.json, the size + mtime of the features and boxes
+        files, and every key with its sorted box indices."""
+        import hashlib
+        h = hashlib.sha256(f"PrototypePrompts v{cls.VERSION}".encode())
+        rel = vps.path.parent
+        meta = rel / "meta.json"
+        h.update(meta.read_bytes() if meta.exists() else b"")
+        for f in (vps.path, rel / "vp_boxes.parquet"):
+            st = f.stat()
+            h.update(f"{f.name}|{st.st_size}|{st.st_mtime_ns}".encode())
+        for k in sorted(boxes):
+            h.update(k.encode() + b"\0" + np.sort(np.asarray(boxes[k], dtype=np.int64)).tobytes())
+        return h.hexdigest()
+
+    def _build(self, vps: VisualPrompts, boxes: dict[str, np.ndarray]) -> None:
+        f = vps.features
+        _, self.n_cells, self.dim = f.shape
         norm = torch.nn.functional.normalize
         feats, covs = [], []
         for k in self.keys:
@@ -216,7 +259,6 @@ class PrototypePrompts:
             covs.append(torch.cat([torch.ones(1), cov]))
         self.proto = torch.stack(feats)  # [n_keys, 14, dim]
         self.cov = torch.stack(covs)  # [n_keys, 14]
-        self._row = {k: i for i, k in enumerate(self.keys)}
 
     def index(self, key: str) -> int:
         return self._row.get(key, -1)
@@ -226,6 +268,12 @@ class PrototypePrompts:
             return {"vp_feat": torch.zeros(self.n_cells, self.dim), "vp_cov": torch.zeros(self.n_cells),
                     "vp_valid": torch.tensor(False)}
         return {"vp_feat": self.proto[i].clone(), "vp_cov": self.cov[i].clone(), "vp_valid": torch.tensor(True)}
+
+
+def prototype_cache_dir() -> Path:
+    """Where the release-val prototypes are cached: ``$CANVIT_PROTOTYPE_CACHE``, else ``~/.cache/canvit/prototypes``
+    (never the release folder, which is read-only)."""
+    return Path(os.environ.get("CANVIT_PROTOTYPE_CACHE", "~/.cache/canvit/prototypes")).expanduser()
 
 
 def log_prototypes(p: PrototypePrompts) -> None:
@@ -483,7 +531,7 @@ def make_release_val_loader(cfg: SearchConfig, pictures: ReleasePictures | None 
     vp = vp if vp is not None else _visual_prompts(cfg)
     proto = None
     if vp is not None and not cfg.prompt.eval_single_visual_cue:  # the average picture cue (default, 2026-12-08)
-        vp = proto = PrototypePrompts(vp, val_prototype_boxes(cfg.release_dir))
+        vp = proto = PrototypePrompts(vp, val_prototype_boxes(cfg.release_dir), cache_dir=prototype_cache_dir())
         log_prototypes(proto)
     ds = ReleaseDataset(pictures, scene_size=cfg.scene_size, aug=None, visual_prompts=vp)
     trials = val_trials(cfg.release_dir, visual_prompts=uses_visual_prompts(cfg), prototypes=proto)

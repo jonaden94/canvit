@@ -514,6 +514,39 @@ def test_prototype_tokens_fill_their_grid(vp_release_with_holes, tokens):
         assert torch.allclose(out.tokens[1, 0], out.vec[1] + enc.cell_pos[0], atol=1e-6)
 
 
+def test_prototype_cache_loads_what_a_fresh_build_gives(vp_release_with_holes, tmp_path, monkeypatch):
+    """A cached load equals a fresh build bit for bit, and does not build; other boxes or another formula version
+    get their own file; a file whose hash does not match its name is refused."""
+    import os
+
+    from canvit.search.release import PrototypePrompts, VisualPrompts
+    vps, cache = VisualPrompts(vp_release_with_holes), tmp_path / "cache"
+    boxes = {"bowl": np.array([1]), "bottle": np.array([4, 0, 2])}
+    fresh = PrototypePrompts(vps, boxes)
+    first = PrototypePrompts(vps, boxes, cache_dir=cache)
+    files = sorted(os.listdir(cache))
+    assert len(files) == 1 and files[0].endswith(".pt")  # no tmp file left
+    monkeypatch.setattr(PrototypePrompts, "_build", lambda *a: pytest.fail("built instead of loading"))
+    loaded = PrototypePrompts(vps, {"bottle": np.array([0, 2, 4]), "bowl": np.array([1])}, cache_dir=cache)
+    for p in (first, loaded):
+        assert p.keys == fresh.keys and p.n_boxes.tolist() == fresh.n_boxes.tolist()
+        assert torch.equal(p.proto, fresh.proto) and torch.equal(p.cov, fresh.cov)
+        assert (p.n_cells, p.dim) == (14, 768)
+        for i in range(len(p.keys)):
+            assert all(torch.equal(p.sample(i)[k], fresh.sample(i)[k]) for k in ("vp_feat", "vp_cov", "vp_valid"))
+    monkeypatch.undo()
+    PrototypePrompts(vps, {"bowl": np.array([1]), "bottle": np.array([0, 2])}, cache_dir=cache)
+    monkeypatch.setattr(PrototypePrompts, "VERSION", PrototypePrompts.VERSION + 1)
+    PrototypePrompts(vps, boxes, cache_dir=cache)
+    assert len(os.listdir(cache)) == 3
+    monkeypatch.undo()
+    bad = cache / files[0]
+    c = torch.load(bad, weights_only=True)
+    torch.save({**c, "hash": "0" * 64}, bad)
+    with pytest.raises(ValueError, match="other inputs"):
+        PrototypePrompts(vps, boxes, cache_dir=cache)
+
+
 def test_coco_prototypes_one_per_category_by_default(fake_cs18, fake_vp_release):
     from canvit.search.config import PromptConfig, SearchConfig
     from canvit.search.data import make_search_val_loader
@@ -580,6 +613,8 @@ def test_release_val_uses_the_prototype_by_default(fake_vp_release, tmp_path):
             else:  # P1's candidates without box 0 (on a val picture): boxes 2 and 3
                 for c in (0, 3, 9):
                     np.testing.assert_allclose(got[c].numpy(), _proto(full, (2, 3), c), rtol=0, atol=1e-6)
+    import os
+    assert len(os.listdir(os.environ["CANVIT_PROTOTYPE_CACHE"])) == 1  # the default loader cached its prototype
 
 
 def test_val_prototype_boxes_skip_val_pictures_and_their_near_duplicates(tmp_path):
