@@ -81,6 +81,8 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
  --opts.n-steps $STEPS_PER_JOB --opts.resume True --opts.amp-dtype bfloat16
  --cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5"
 ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.prompt.eval-cosine-baseline"
+# Every centred arm takes the picture-centring flags + cosine init from here (one place; canvit_manager 2026-12-09)
+CENTRED="--cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15"
 case $ARM in
   cosmap) ;;
   cosmap-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0" ;;
@@ -88,13 +90,13 @@ case $ARM in
   residual-learn-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   cosmap-distill-nocond) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   cosmap-distill-nocond-frozen) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head" ;;
-  cosmap-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  cosmap-distill-nocond-frozen-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  cosmap-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  residual-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 42.7 --rl.entropy-target ${ENT:-4.0}" ;;
-  residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 42.7 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
+  cosmap-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED" ;;
+  cosmap-distill-nocond-frozen-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head $CENTRED" ;;
+  cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False $CENTRED" ;;
+  cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED" ;;
+  cosmap-centred) ARM_ARGS="$ARM_ARGS $CENTRED" ;;
+  residual-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED --cfg.prompt.policy-residual 100.3 42.7 --rl.entropy-target ${ENT:-4.0}" ;;
+  residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED --cfg.prompt.policy-residual 100.3 42.7 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
