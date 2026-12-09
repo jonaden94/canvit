@@ -336,7 +336,7 @@ class SearchRunTask:
         c = self.cfg
         if self._prompt_mode:
             model = self._build_prompt_model(device, prior_model_config)
-            model.cosine_centre = c.prompt.eval_cosine_centre  # evaluation only (refused for training loaders)
+            model.cosine_centre = c.prompt.cosine_centre
         elif prior_model_config and "canvit" in prior_model_config:
             # A resume or a standalone eval: the checkpoint's OWN architecture (backbone + head);
             # the caller loads all its weights (strict), so cfg.model_repo is not read.
@@ -887,13 +887,13 @@ class SearchRunTask:
                 if scene_target is not None:
                     checks["scene_cos"].append(F.cosine_similarity(scene, scene_target, dim=-1).mean(-1))
                 if cosine:  # zero-shot baseline: cosine of the raw predicted features and the raw prompt
-                    if self.cfg.prompt.eval_cosine_centre == "none":
+                    if self.cfg.prompt.cosine_centre == "none":
                         cos = F.cosine_similarity(model.scene["std"].destandardize(scene), targets.raw[:, None],
                                                   dim=-1)
-                    else:  # --cfg.prompt.eval-cosine-centre: orthogonal to the mean DINOv3 patch direction
+                    else:  # --cfg.prompt.cosine-centre: orthogonal to the mean DINOv3 patch direction
                         from .model import centre_cosine_inputs
                         s_c, r_c = centre_cosine_inputs(model.scene["std"].destandardize(scene), targets.raw.float(),
-                                                        targets.visual, self.cfg.prompt.eval_cosine_centre,
+                                                        targets.visual, self.cfg.prompt.cosine_centre,
                                                         model.scene["std"].mean)
                         cos = F.cosine_similarity(s_c, r_c[:, None], dim=-1)
                     g_cos = argmax_centres(cos.view(B, cg, cg))

@@ -141,7 +141,7 @@ class CanViTForVisualSearch(nn.Module):
         return heat, pres
 
     cosine_centre: str = "none"
-    """``--cfg.prompt.eval-cosine-centre`` (evaluation only; set by the task, not part of the checkpoint)."""
+    """``--cfg.prompt.cosine-centre`` (set by the task from the run config, not a weight)."""
 
     def cosine_map(self, x, cue):
         """[B, G, G] cosine of the DINOv3 features predicted from canvas tokens ``x`` [B, G, G, D] (the scene head,
@@ -195,7 +195,7 @@ class CanViTForVisualSearch(nn.Module):
 
 def centre_cosine_inputs(scene: torch.Tensor, raw: torch.Tensor, visual: torch.Tensor, mode: str,
                          mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``--cfg.prompt.eval-cosine-centre``: remove the component along the mean DINOv3 patch direction m
+    """``--cfg.prompt.cosine-centre``: remove the component along the mean DINOv3 patch direction m
     (``mean`` [positions, 768] = the scene standardizer's mean, averaged over positions and normalised) from the
     predicted features ``scene`` [B, N, 768] and the prompt vectors ``raw`` [B, 768] of the rows ``mode`` selects
     ('visual': ``visual`` rows; 'all': every row; 'none': unchanged). A cosine of the results is the cosine in the

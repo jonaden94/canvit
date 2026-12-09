@@ -909,7 +909,7 @@ def test_policy_residual_learn_starts_at_init_and_learns_w_pi():
 
 
 def test_centre_cosine_inputs_projects_out_the_mean_patch_direction():
-    """--cfg.prompt.eval-cosine-centre (row 17 F2): the chosen rows' features and prompt lose their component along
+    """--cfg.prompt.cosine-centre (row 17 F2): the chosen rows' features and prompt lose their component along
     m = the standardizer's mean over positions (normalised); other rows and mode 'none' are untouched."""
     from canvit.search.model import centre_cosine_inputs
     g = torch.Generator().manual_seed(0)
@@ -934,12 +934,12 @@ def test_centre_cosine_inputs_projects_out_the_mean_patch_direction():
 @pytest.mark.parametrize("cosine_map", [False, True])
 def test_cosine_centre_off_is_unchanged_and_visual_touches_only_picture_rows(tmp_path, cosine_map):
     """Default 'none' = the plain cosine (the model's map bit-equal to the formula); 'visual' leaves every text key of
-    the val bit-identical (text rows are not centred) and changes the picture map; training with it is refused."""
+    the val bit-identical (text rows are not centred) and changes the picture map."""
     import json
     from canvit.search.model import centre_cosine_inputs
 
     def val(mode, d):
-        cfg = _cfg(visual_share=0.5, eval_cosine_baseline=True, cosine_map=cosine_map, eval_cosine_centre=mode)
+        cfg = _cfg(visual_share=0.5, eval_cosine_baseline=True, cosine_map=cosine_map, cosine_centre=mode)
         task = _TinyPromptTask(replace(cfg, eval_policies=("policy", "greedy_cos")), rl=_rl(reward="fractional"))
         model, head = task.build_model(torch.device("cpu"))
         assert model.cosine_centre == mode
@@ -970,7 +970,30 @@ def test_cosine_centre_off_is_unchanged_and_visual_touches_only_picture_rows(tmp
     assert any(off[k] != on[k] for k in vis), "centring the picture rows changed nothing"
 
 
-def test_cosine_centre_is_refused_for_training():
-    from canvit.search.release import make_release_loaders
-    with pytest.raises(ValueError, match="evaluation"):
-        make_release_loaders(_cfg(eval_cosine_centre="visual"))
+def test_cosine_centre_trains_with_the_centred_map():
+    """--cfg.prompt.cosine-centre visual in training (exp51e, Jonathan 2026-12-09): the model built for training uses
+    the centred map in its heatmap, presence and policy input (step 0 heatmap = w_h * centred c, picture rows only),
+    and a short run trains with finite losses."""
+    from canvit.search.model import centre_cosine_inputs
+    cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0, 5.0, 2.0, -0.5),
+               scene_optim_group="backbone", eval_cosine_baseline=True, cosine_centre="visual")
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, _ = task.build_model(torch.device("cpu"))
+    assert model.cosine_centre == "visual"
+    b = _batch(6, seed=3)
+    cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+    assert cue.visual.any() and (~cue.visual).any()
+    x = torch.randn(6, G, G, model.canvit.canvas_dim)
+    heat, pres = model.search_head(x, cue)
+    scene = model.scene["std"].destandardize(model.predict_scene(x).float())
+    s, r = centre_cosine_inputs(scene, cue.raw.float(), cue.visual, "visual", model.scene["std"].mean)
+    c = torch.nn.functional.cosine_similarity(s, r[:, None], dim=-1).view(6, G, G)
+    plain = torch.nn.functional.cosine_similarity(scene, cue.raw[:, None].float(), dim=-1).view(6, G, G)
+    v = cue.visual
+    assert torch.equal(c[~v], plain[~v]) and not torch.allclose(c[v], plain[v])
+    wh = torch.where(v, torch.tensor(5.0), torch.tensor(7.0))
+    assert torch.allclose(heat, wh[:, None, None] * c, atol=1e-6)
+    task2 = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    last = _run(task2, n_steps=3)
+    assert task2.built.cosine_centre == "visual"
+    assert torch.isfinite(torch.tensor(last["total_loss"]))

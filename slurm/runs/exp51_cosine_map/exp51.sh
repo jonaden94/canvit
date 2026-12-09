@@ -21,6 +21,11 @@
 #   in the backbone (AdaLN off, no prompt tokens): the prompt enters only the heads (FiLM), the cosine map and the
 #   policy, so the canvas stays prompt-free as the distill target and the cosine map assume; reason:
 #   canvit_claude/canvit/search/zeroshot_improve/picture_drop/README.md)
+#   | cosmap-distill-centred (row 17 exp51e, c2, Jonathan 2026-12-09: = cosmap-distill with the picture rows' cosine
+#   map centred (--cfg.prompt.cosine-centre visual: cos orthogonal to the mean DINOv3 patch direction) in training and
+#   eval; picture (w_h, w_p, b_p) refitted on the centred map like the default (same script, basic-v5 training trials,
+#   frozen exp38): 9.02 5.82 -2.15; text entries = the default. Conditioning kept as in C1 (centred map at eval on
+#   C1 20k: heatmap with vs without conditioning .887 vs .890); record picture_drop/README.md)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -62,6 +67,7 @@ case $ARM in
   residual-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --rl.entropy-target ${ENT:-4.0}" ;;
   residual-learn-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   cosmap-distill-nocond) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
+  cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps

@@ -181,15 +181,18 @@ class PromptConfig:
     raw prompt vector (needs the pretraining scene head, kept for it). A checkpoint trained without it (a frozen
     backbone, e.g. exp48-frozen) gets it from ``--cfg.model-repo`` at evaluation, only if its CanViT weights equal
     that source's. Adds ``found_cos*``, ``presence_auc_cos`` / ``presence_auc`` and the rule ``greedy_cos``."""
-    eval_cosine_centre: Literal["none", "visual", "all"] = "none"
-    """Evaluation only (row 17, canvit_manager 2026-12-08; training with it waits for Jonathan). The cosine map (the
+    cosine_centre: Literal["none", "visual", "all"] = "none"
+    """Row 17 (canvit_manager 2026-12-08; training with it: Jonathan 2026-12-09, exp51e). The cosine map (the
     training-free baseline's, ``eval_cosine_baseline``, and the model's own, ``cosine_map``, incl. the policy's
     channel) taken orthogonal to the mean DINOv3 patch direction m (the scene standardizer's mean over positions,
     normalised): cos(P s, P r), P = I - m m^T, for the rows of the chosen prompt types ('visual': picture cues only;
     'all': every row). Reason: average picture cues point along m (cos .73, pairwise .69 between COCO-Search18
     categories; text .12), so the plain picture map mostly scores how typical a patch is. 'none' (default): the
     plain cosine, bit-identical. With ``eval_cosine_baseline`` and 'visual': the "training-free baseline (average
-    picture cue, centred)"."""
+    picture cue, centred)". Applies in training too (the model's map, its heads' and policy's input); it is part of
+    the run's config, so a checkpoint trained with it is evaluated with it; on a checkpoint trained without it the
+    flag changes the map at evaluation only. With ``cosine_map`` in training, the picture entries of ``cosine_init``
+    should be fitted on the centred map (the centred cosines are on another scale)."""
     eval_single_visual_cue: bool = False
     """Evaluation only (needs visual prompts: a visual share > 0, or ``--cfg.visual-prompts``). Default (since
     2026-12-08, Jonathan): a visual row's prompt is its class's average picture cue (``release.PrototypePrompts``):
