@@ -30,6 +30,13 @@
 #   control for how much of exp51d's zero-shot gain needs backbone fine-tuning; a frozen backbone forces the prompt
 #   encoder and scene head into the head group (LR 4e-4 instead of 1e-5, Jonathan's variant A); record
 #   canvit_claude/canvit/search/zeroshot_improve/picture_drop/exp51d_frozen_plan.md)
+#   | cosmap-distill-nocond-frozen-centred (row 21, c4, Jonathan 2026-12-09 19:0x: = cosmap-distill-nocond-frozen with
+#   the picture rows' cosine map centred + the picture init refit, as cosmap-distill-centred; submit with
+#   MAX_STEPS=40000; compared with exp51d-centred)
+#   | cosmap-policyonly-centred (row 21, c4, Jonathan 2026-12-09 19:0x: policy-only baseline: backbone AND heads frozen
+#   (--spec.train-head False: prompt encoder, scene head and (w_h, w_p, b_p) stay at init too), no distill, no prompt
+#   conditioning in the backbone, centred picture map + refit init; only the policy trains, so the heatmap and presence
+#   stay the training-free baseline's (centred); submit with MAX_STEPS=40000)
 #   | cosmap-centred (row 15, c3, Jonathan 2026-12-09: every arm re-run with the centred picture cosine, 40k steps:
 #   = cosmap (no distill) + exp51e's centring and picture (w_h, w_p, b_p) refit; MAX_STEPS=40000 at submit)
 #   | residual-learn-distill-centred (row 15, c3, same request: = residual-learn-distill + exp51e's centring and refit;
@@ -80,6 +87,8 @@ case $ARM in
   cosmap-distill-nocond) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   cosmap-distill-nocond-frozen) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head" ;;
   cosmap-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
+  cosmap-distill-nocond-frozen-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
+  cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   cosmap-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 ${WPI_VIS:?WPI_VIS=<picture w_pi on the centred map>} --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
