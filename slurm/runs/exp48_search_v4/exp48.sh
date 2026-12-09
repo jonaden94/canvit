@@ -21,7 +21,9 @@
 #           2x2 grid map x distillation, next to exp51's 40k centred arms) = v5-vmix 1:1, 40,000 steps (default for these
 #           arms); distill-40k adds C1's distillation: --cfg.prompt.distill-weight 1.0 with the scene head in the
 #           backbone group (--cfg.prompt.scene-optim-group backbone, as in every exp51 arm; without it the scene head
-#           would train at the heads' 4e-4). No cosine map, so no centring. Evals = current main's defaults
+#           would train at the heads' 4e-4; set in both arms so they differ only in the distill weight: without
+#           distillation no scene head is built and the flag has no effect). Human eval at every val as exp51.sh
+#           (final-run rule: config = exp51e-centred except map / distill fields). No cosine map, so no centring. Evals = current main's defaults
 #           (CS18 split1 valid at every val, average picture cue). Record canvit_claude/canvit/search/zeroshot_improve/no_map_40k.md
 #   frozen  the backbone is frozen; the prompt enters through the FiLM heads and the policy only (no AdaLN, no
 #           tokens: the frozen backbone records no graph, so they would get no gradient); chunked BPTT 2 frees the
@@ -71,12 +73,15 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
 case $ARM in
   ft)     ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5" ;;
   ft2a)   ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone" ;;
-  vmix|v5-vmix|v5-vmix-40k)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  vmix|v5-vmix)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  v5-vmix-40k) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5 --cfg.prompt.scene-optim-group backbone" ;;
   v5-vmix-distill-40k) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5 --cfg.prompt.distill-weight 1.0 --cfg.prompt.scene-optim-group backbone" ;;
   vonly|v5-vonly) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 1.0" ;;
   frozen) ARM_ARGS="--spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
+# row 22 arms: c2's human eval at the val steps, exactly as exp51.sh's HUMANLIKE_ARGS (final runs: no hidden differences)
+case $ARM in *-40k) ARM_ARGS="$ARM_ARGS --opts.human-eval-every 4000 --opts.human-eval-data /mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/online_eval/cs18_fitscore_tp_100x5_s0.pt" ;; esac
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 
