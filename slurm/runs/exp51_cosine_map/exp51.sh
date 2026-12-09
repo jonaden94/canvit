@@ -30,6 +30,8 @@
 #   control for how much of exp51d's zero-shot gain needs backbone fine-tuning; a frozen backbone forces the prompt
 #   encoder and scene head into the head group (LR 4e-4 instead of 1e-5, Jonathan's variant A); record
 #   canvit_claude/canvit/search/zeroshot_improve/picture_drop/exp51d_frozen_plan.md)
+#   | cosmap-distill-nocond-centred (row 17 exp51d-centred, c2, Jonathan 2026-12-09 via canvit_manager: = exp51d
+#   (cosmap-distill-nocond) + the centred picture cosine and picture init refit of exp51e; 40k steps)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -72,6 +74,7 @@ case $ARM in
   residual-learn-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.policy-residual 100.3 58.3 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   cosmap-distill-nocond) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   cosmap-distill-nocond-frozen) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head" ;;
+  cosmap-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
