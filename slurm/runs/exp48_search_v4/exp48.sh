@@ -17,6 +17,12 @@
 #           0.79 s/step, 18.6 GB (canvit_claude/canvit/search/release_v4/plan.md section 9)
 #   v5-vmix / v5-vonly  (row 7, Jonathan 2026-12-07) = vmix / vonly on basic-v5 (basic-v4 without picture cues from val
 #           pictures or their near-duplicates; vmix / vonly on v4 were cancelled for that). Run names exp48-v5-<arm>-s<seed>
+#   v5-vmix-40k / v5-vmix-distill-40k  (row 22, Jonathan via canvit_manager 2026-12-09 19:5x: the no-map half of the
+#           2x2 grid map x distillation, next to exp51's 40k centred arms) = v5-vmix 1:1, 40,000 steps (default for these
+#           arms); distill-40k adds C1's distillation: --cfg.prompt.distill-weight 1.0 with the scene head in the
+#           backbone group (--cfg.prompt.scene-optim-group backbone, as in every exp51 arm; without it the scene head
+#           would train at the heads' 4e-4). No cosine map, so no centring. Evals = current main's defaults
+#           (CS18 split1 valid at every val, average picture cue). Record canvit_claude/canvit/search/zeroshot_improve/no_map_40k.md
 #   frozen  the backbone is frozen; the prompt enters through the FiLM heads and the policy only (no AdaLN, no
 #           tokens: the frozen backbone records no graph, so they would get no gradient); chunked BPTT 2 frees the
 #           head and policy graphs every 2 glimpses (SearchRunTask.bptt_for)
@@ -28,11 +34,12 @@
 # PRINT_ARGS=1 ARM=... SEED=... bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
 
-ARM="${ARM:?ARM=ft|ft2a|vmix|vonly|v5-vmix|v5-vonly|frozen}"
+ARM="${ARM:?ARM=ft|ft2a|vmix|vonly|v5-vmix|v5-vonly|v5-vmix-40k|v5-vmix-distill-40k|frozen}"
 SEED="${SEED:?SEED}"
 RUN_GROUP=jon_exp48_search_v4
 RUN_NAME=exp48-$ARM-s$SEED
 LR=0.0004                     # heads (incl. the prompt modules) and policy, as exp43
+case $ARM in *-40k) MAX_STEPS="${MAX_STEPS:-40000}" ;; esac
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:?STEPS_PER_JOB (from the A100 timing)}"
 N_JOBS=$(( (MAX_STEPS + STEPS_PER_JOB - 1) / STEPS_PER_JOB ))
@@ -64,7 +71,8 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
 case $ARM in
   ft)     ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5" ;;
   ft2a)   ARM_ARGS="--cfg.prompt.tokens 1x1 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone" ;;
-  vmix|v5-vmix)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  vmix|v5-vmix|v5-vmix-40k)   ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5" ;;
+  v5-vmix-distill-40k) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5 --cfg.prompt.distill-weight 1.0 --cfg.prompt.scene-optim-group backbone" ;;
   vonly|v5-vonly) ARM_ARGS="--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 1.0" ;;
   frozen) ARM_ARGS="--spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.no-adaln --cfg.prompt.tokens none" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
