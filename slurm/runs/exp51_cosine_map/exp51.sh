@@ -53,6 +53,10 @@ SEED="${SEED:?SEED}"
 ARM="${ARM:-cosmap}"
 RUN_GROUP=jon_exp51_cosine_map
 RUN_NAME=exp51-$ARM-v5-s$SEED
+# Final runs (Jonathan 2026-12-09 19:4x, canvit_manager): every centred arm is a final run and gets the fixed tag
+# "final" -> a fresh run dir + W&B id (never resumes an earlier centred dir, e.g. the stopped exp51e at step 8000
+# with init 9.02); the cosine init itself is in the config ($CENTRED). Plain arms keep their names (their runs exist).
+case $ARM in *-centred) RUN_NAME=exp51-$ARM-final-v5-s$SEED ;; esac
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
