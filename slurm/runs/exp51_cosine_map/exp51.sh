@@ -39,9 +39,11 @@
 #   stay the training-free baseline's (centred); submit with MAX_STEPS=40000)
 #   | cosmap-centred (row 15, c3, Jonathan 2026-12-09: every arm re-run with the centred picture cosine, 40k steps:
 #   = cosmap (no distill) + exp51e's centring and picture (w_h, w_p, b_p) refit; MAX_STEPS=40000 at submit)
+#   | residual-distill-centred (row 15, c3, Jonathan 2026-12-09: exp51b-centred = residual-distill (fixed w_pi) + the
+#   same centring, refit and picture w_pi as residual-learn-distill-centred, so the two differ only in learned vs fixed)
 #   | residual-learn-distill-centred (row 15, c3, same request: = residual-learn-distill + exp51e's centring and refit;
 #   picture w_pi init refitted on the centred map by exp51b's rule (softmax(w_pi * c) entropy 4.0 on picture-only
-#   training trials); record canvit_claude/canvit/search/zeroshot_improve/README.md 'Centred re-runs')
+#   training trials; sweep 17875765, K x 9.02 for K 3-8: entropy 4.74/4.27/3.91/3.62/3.19 -> 42.7); record canvit_claude/canvit/search/zeroshot_improve/README.md 'Centred re-runs')
 #   | cosmap-distill-nocond-centred (row 17 exp51d-centred, c2, Jonathan 2026-12-09 via canvit_manager: = exp51d
 #   (cosmap-distill-nocond) + the centred picture cosine and picture init refit of exp51e; 40k steps)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
@@ -91,7 +93,8 @@ case $ARM in
   cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
   cosmap-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15" ;;
-  residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 ${WPI_VIS:?WPI_VIS=<picture w_pi on the centred map>} --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
+  residual-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 42.7 --rl.entropy-target ${ENT:-4.0}" ;;
+  residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15 --cfg.prompt.policy-residual 100.3 42.7 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
