@@ -86,7 +86,14 @@ COMMON="--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt
  --cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5"
 ARM_ARGS="--cfg.prompt.cosine-map --cfg.prompt.scene-optim-group backbone --cfg.prompt.eval-cosine-baseline"
 # Every centred arm takes the picture-centring flags + cosine init from here (one place; canvit_manager 2026-12-09)
-CENTRED="--cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 9.02 5.82 -2.15"
+# Picture (w_h, w_p, b_p) = (18, 10, -3.57), c2 row 17 sweep 2026-12-09: the init fitted on the centred map (9.02 5.82
+# -2.15, basic-v5 training trials) gives the map too little weight out of domain and training does not move it
+# (9.02 -> 8.94 in 8k steps). Eval-only sweep on exp51e 8k + exp51d 20k: w_h 18 = smallest value within noise of the
+# best on CS18 picture found_cell t9 and better, not worse, in domain; w_p 10 (CS18 presence AUC rises monotonically
+# with w_p, in-domain AUC falls slightly; 10 takes most of the gain at -.002 in domain); b_p refitted for w_p 10 on the
+# same training trials (w_p fixed, BCE). Text entries unchanged. Record:
+# canvit_claude/canvit/search/zeroshot_improve/picture_drop/README.md (w_h sweep).
+CENTRED="--cfg.prompt.cosine-centre visual --cfg.prompt.cosine-init 17.9 12.47 -2.65 18 10 -3.57"
 case $ARM in
   cosmap) ;;
   cosmap-distill) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0" ;;
