@@ -595,3 +595,49 @@ def test_coco_per_category_metrics_go_to_jsonl_not_to_the_tracker(fake_cs18, tmp
     assert sum(n.values()) == 8  # 4 present + 4 absent valid pairs
     for k in ("presence_acc_t2_random", "correct_found_t2_random", "correct_hit_cell_t2_random"):
         assert sum(full[f"{k}_cat{c}"] * n[c] for c in cats) / 8 == pytest.approx(full[k]), k
+
+
+def test_coco_drop_valid_pictures_drops_only_train_pairs_on_valid_pictures(fake_cs18, tmp_path):
+    """Row 23 (2026-12-10): --cfg.coco-drop-valid-pictures leaves out the train pairs whose picture is also a valid
+    picture; off (default), the train pairs are exactly as before."""
+    import json
+
+    from canvit.search.data import make_search_loaders
+
+    from .conftest import _ta_record
+    src, _ = fake_cs18
+    root = tmp_path / "cs18"
+    (root / "fixations").mkdir(parents=True)
+    (root / "images").symlink_to(src / "images")
+    for f in (src / "fixations").iterdir():
+        (root / "fixations" / f.name).write_text(f.read_text())
+    ta_file = root / "fixations" / "coco_search18_fixations_TA_trainval.json"
+    ta_file.write_text(json.dumps(json.loads(ta_file.read_text()) + [_ta_record("valid_000000.jpg", "bowl", 1, "train")]))
+    names = lambda loader: [(r.path.name, r.text) for r in loader.dataset.records]  # noqa: E731
+    on = make_search_loaders(_cfg(root, coco_drop_valid_pictures=True))
+    off = make_search_loaders(_cfg(root))
+    base = make_search_loaders(_cfg(src))
+    assert ("valid_000000.jpg", "bowl") in names(off[0]) and len(names(off[0])) == len(names(base[0])) + 1
+    assert names(on[0]) == names(base[0])  # exactly the extra pair is gone, order kept
+    assert names(on[1]) == names(off[1]) == names(base[1])  # val untouched
+
+
+def test_class_random_train_length_draws_like_prompt_search(fake_cs18):
+    """Row 23 (2026-12-10): --cfg.class-random-train-length gives class-cued search the prompt-cued training length
+    (seeded by (seed, step), chunked BPTT of prompt.bptt_chunk); off (default) keeps n_timesteps and BPTT none."""
+    root, _ = fake_cs18
+    off = _TinyTask(_cfg(root), rl=_rl())
+    assert off.default_spec().bptt.mode == "none" and off.bptt_for(frozen=True) is None
+    on = _TinyTask(_cfg(root, class_random_train_length=True), rl=_rl())
+    spec = on.default_spec()
+    assert spec.bptt.mode == "chunked" and spec.bptt.chunk_size == 2 and not spec.train_backbone
+    assert on.bptt_for(frozen=True).mode == "chunked"
+    model, head = on.build_model(torch.device("cpu"))
+    batch = {"image": torch.zeros(2, 3, 224, 224), "target": torch.tensor([0, 1]), "present": torch.tensor([1, 1]),
+             "boxes": torch.tensor([[[-0.1, -0.1, 0.1, 0.1]], [[0.2, 0.2, 0.4, 0.4]]])}
+    lengths = [on.bind(batch, torch.device("cpu"), model=model, head=head).rollout_length for _ in range(40)]
+    assert lengths == [on._train_length(s) for s in range(40)] and len(set(lengths)) > 1
+    assert all(n % 2 == 0 for n in lengths)
+    assert not hasattr(off.bind(batch, torch.device("cpu"), model=model, head=head), "rollout_length")
+    last = _run(on, n_steps=3)
+    assert torch.isfinite(torch.tensor(last["total_loss"]))

@@ -33,6 +33,12 @@
 #   | cosmap-distill-nocond-frozen-centred (row 21, c4, Jonathan 2026-12-09 19:0x: = cosmap-distill-nocond-frozen with
 #   the picture rows' cosine map centred + the picture init refit, as cosmap-distill-centred; submit with
 #   MAX_STEPS=40000; compared with exp51d-centred)
+#   | class-cs18train (row 23, c4, Jonathan 2026-12-10 02:2x via canvit_manager: class-cued COCO-Search18 reference
+#   for the zero-shot runs: = run 8 (cosmap-distill-nocond-frozen-centred) except conditioning + data: the 18-class
+#   embedding (--cfg.prompt.cue class, no prompt/map/distill), trained on COCO-Search18 split1 train without the
+#   pairs on valid pictures, random training lengths as run 8; run 8's resolved aug pinned (CS18 defaults differ);
+#   val = split1 valid; submit with MAX_STEPS=10000 VAL_EVERY=1000; record
+#   canvit_claude/canvit/search/zeroshot_improve/cs18_trained/plan.md)
 #   | cosmap-policyonly-centred (row 21, c4, Jonathan 2026-12-09 19:0x: policy-only baseline: backbone AND heads frozen
 #   (--spec.train-head False: prompt encoder, scene head and (w_h, w_p, b_p) stay at init too), no distill, no prompt
 #   conditioning in the backbone, centred picture map + refit init; only the policy trains, so the heatmap and presence
@@ -59,6 +65,7 @@ RUN_NAME=exp51-$ARM-v5-s$SEED
 # "final" -> a fresh run dir + W&B id (never resumes an earlier centred dir, e.g. the stopped exp51e at step 8000
 # with init 9.02); the cosine init itself is in the config ($CENTRED). Plain arms keep their names (their runs exist).
 case $ARM in *-centred) RUN_NAME=exp51-$ARM-final-v5-s$SEED ;; esac
+case $ARM in class-cs18train) RUN_NAME=exp51-$ARM-s$SEED ;; esac
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -105,6 +112,10 @@ case $ARM in
   cosmap-distill-nocond-frozen) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head" ;;
   cosmap-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED" ;;
   cosmap-distill-nocond-frozen-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head $CENTRED" ;;
+  class-cs18train) COMMON="${COMMON/--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt/--cfg.dataset coco_search18 --cfg.prompt.cue class}"
+    COMMON="${COMMON/--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5/}"
+    COMMON="${COMMON/--cfg.val-every 4000/--cfg.val-every ${VAL_EVERY:-1000}}"
+    ARM_ARGS="--cfg.coco-drop-valid-pictures --cfg.class-random-train-length --cfg.aug.crop-scale 0.9 1.0 --cfg.aug.color-jitter True --cfg.aug.jitter 0.4 0.4 0.4 0.0 --cfg.aug.grayscale-p 0.0" ;;
   cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False $CENTRED" ;;
   cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED" ;;
   cosmap-centred) ARM_ARGS="$ARM_ARGS $CENTRED" ;;

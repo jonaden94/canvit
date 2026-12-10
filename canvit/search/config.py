@@ -229,6 +229,14 @@ class SearchConfig:
     """``both`` (Haoze's default): every target-present AND every target-absent (image, cue)
     pair, about 50/50; adds the presence readout and its loss. ``tp``: target-present only.
     All images live in ``data_root/images/`` (the restructured layout, see ``data.py``)."""
+    coco_drop_valid_pictures: bool = False
+    """Class-cued TRAINING on COCO-Search18 (row 23, 2026-12-10): leave out every train pair whose picture is also a
+    valid picture (split1: 21 pairs on 20 pictures). Off: the split's train pairs as before."""
+    class_random_train_length: bool = False
+    """Class-cued TRAINING (row 23, 2026-12-10): each step's glimpse count drawn as prompt-cued search draws it
+    (``prompt.train_timesteps`` / ``prompt.train_length_continue``, ``SearchRunTask._train_length``; validation keeps
+    ``n_timesteps``), with ``prompt.bptt_chunk`` chunks (the frozen prompt-cued runs' regime), so a class-cued run
+    trains like run 8. Off: every step ``n_timesteps`` glimpses, no BPTT (as before). Prompt-cued search always draws."""
     coco_part: Literal["valid", "trainval"] = "valid"
     """Evaluation on COCO-Search18 only (``harness.evaluate``): the pairs to evaluate. ``valid``: the split's valid
     pairs (training-time validation reads these). ``trainval``: train + valid pairs, the zero-shot test of a model

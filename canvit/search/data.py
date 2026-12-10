@@ -307,8 +307,15 @@ def make_search_loaders(cfg: SearchConfig) -> tuple[DataLoader, DataLoader, list
         raise ValueError("--cfg.coco-part / --cfg.coco-text are for evaluation (harness.evaluate) only: training "
                          "validates on the valid pairs with the category names")
     classes = coco_search18_classes(cfg.data_root)
-    train = SearchDataset(load_records(cfg, "train", classes), scene_size=cfg.scene_size, aug=cfg.aug)
-    val = SearchDataset(load_records(cfg, "valid", classes), scene_size=cfg.scene_size, aug=None)
+    train_recs, valid_recs = load_records(cfg, "train", classes), load_records(cfg, "valid", classes)
+    if cfg.coco_drop_valid_pictures:  # row 23: no train pair on a picture that is also a valid picture
+        valid_pictures = {r.path.name for r in valid_recs}
+        kept = [r for r in train_recs if r.path.name not in valid_pictures]
+        log.info("COCO-Search18 train: %d pairs, %d dropped (their picture is also a valid picture)",
+                 len(kept), len(train_recs) - len(kept))
+        train_recs = kept
+    train = SearchDataset(train_recs, scene_size=cfg.scene_size, aug=cfg.aug)
+    val = SearchDataset(valid_recs, scene_size=cfg.scene_size, aug=None)
     kw = dict(num_workers=cfg.num_workers, pin_memory=True, collate_fn=collate_search,
               persistent_workers=cfg.num_workers > 0)
     return (DataLoader(train, batch_size=cfg.batch_size, shuffle=True, drop_last=True, **kw),

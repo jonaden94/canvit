@@ -215,6 +215,12 @@ class SearchRunTask:
         return self.cfg.prompt.cue == "prompt"
 
     @property
+    def _random_length(self) -> bool:
+        """Training episodes of a random length (``_train_length``): prompt-cued search always, class-cued with
+        ``cfg.class_random_train_length``."""
+        return self._prompt_mode or self.cfg.class_random_train_length
+
+    @property
     def best_metric(self) -> str:
         """Last-glimpse ``found`` (the task head's argmax inside the target box) under the
         learned policy, or under random fixations when no policy is trained (``--preset probe``)."""
@@ -263,7 +269,9 @@ class SearchRunTask:
         return TrainSpec(
             train_backbone=False, train_head=True, train_policy=True, task_weight=1.0, policy_weight=1.0,
             task_grad_to_backbone=False, policy_grad_to_backbone=False,
-            bptt=BpttSpec(mode="none", horizon=self.cfg.n_timesteps),
+            bptt=(BpttSpec(mode="chunked", chunk_size=self.cfg.prompt.bptt_chunk, horizon=self.cfg.n_timesteps)
+                  if self._random_length and self.cfg.prompt.bptt_chunk is not None
+                  else BpttSpec(mode="none", horizon=self.cfg.n_timesteps)),
             optim={"head": head, "policy": policy},
         )
 
@@ -278,7 +286,8 @@ class SearchRunTask:
         the prompt modules would then get gradients through the frozen backbone, a different run, so 'none'."""
         from canvit.harness.spec import BpttSpec
         p = self.cfg.prompt
-        if not (frozen and self._prompt_mode and p.bptt_chunk is not None and not p.adaln and p.tokens == "none"):
+        no_prompt_input = not self._prompt_mode or (not p.adaln and p.tokens == "none")
+        if not (frozen and self._random_length and p.bptt_chunk is not None and no_prompt_input):
             return None
         return BpttSpec(mode="chunked", chunk_size=p.bptt_chunk, horizon=self.cfg.n_timesteps)
 
@@ -601,7 +610,7 @@ class SearchRunTask:
             boxes=batch["boxes"].to(device), canvas_grid=self.canvas_grid(model), cfg=self.cfg,
             policy_embed=policy_embed, present=batch["present"].to(device), saccade_beta=beta,
             scene_target=self._scene_target(batch, device, core), grad_touch=self._grad_touch(core))
-        if self._prompt_mode:  # engine hook: this step's training length (validation keeps n_timesteps)
+        if self._random_length:  # engine hook: this step's training length (validation keeps n_timesteps)
             bound.rollout_length = self._train_length(self._train_step)
         if jp is not None and self._prompt_mode and self.cfg.prompt.cosine_map:  # the policy's map channel
             bound.policy_map = self._map_fn(core, bound.cue)
