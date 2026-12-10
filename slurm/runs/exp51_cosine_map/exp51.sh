@@ -36,7 +36,8 @@
 #   | class-cs18train (row 23, c4, Jonathan 2026-12-10 02:2x via canvit_manager: class-cued COCO-Search18 reference
 #   for the zero-shot runs: = run 8 (cosmap-distill-nocond-frozen-centred) except conditioning + data: the 18-class
 #   embedding (--cfg.prompt.cue class, no prompt/map/distill), trained on COCO-Search18 split1 train without the
-#   pairs on valid pictures, random training lengths as run 8; run 8's resolved aug pinned (CS18 defaults differ);
+#   pairs on valid pictures, random training lengths as run 8; run 8's resolved aug, n_timesteps 10 and eval policy pinned
+#   (the CS18 dataset defaults differ: aug, 4 glimpses, random/greedy/policy);
 #   val = split1 valid; submit with MAX_STEPS=10000 VAL_EVERY=1000; record
 #   canvit_claude/canvit/search/zeroshot_improve/cs18_trained/plan.md)
 #   | cosmap-policyonly-centred (row 21, c4, Jonathan 2026-12-09 19:0x: policy-only baseline: backbone AND heads frozen
@@ -115,7 +116,7 @@ case $ARM in
   class-cs18train) COMMON="${COMMON/--cfg.dataset release --cfg.release-dir $RELEASE --cfg.prompt.cue prompt/--cfg.dataset coco_search18 --cfg.prompt.cue class}"
     COMMON="${COMMON/--cfg.prompt.tokens 2x2 --cfg.prompt.backbone-lr 1e-5 --cfg.prompt.optim-group backbone --cfg.prompt.visual-share 0.5/}"
     COMMON="${COMMON/--cfg.val-every 4000/--cfg.val-every ${VAL_EVERY:-1000}}"
-    ARM_ARGS="--cfg.coco-drop-valid-pictures --cfg.class-random-train-length --cfg.aug.crop-scale 0.9 1.0 --cfg.aug.color-jitter True --cfg.aug.jitter 0.4 0.4 0.4 0.0 --cfg.aug.grayscale-p 0.0" ;;
+    ARM_ARGS="--cfg.coco-drop-valid-pictures --cfg.class-random-train-length --cfg.n-timesteps 10 --cfg.eval-policies policy --cfg.aug.crop-scale 0.9 1.0 --cfg.aug.color-jitter True --cfg.aug.jitter 0.4 0.4 0.4 0.0 --cfg.aug.grayscale-p 0.0" ;;
   cosmap-policyonly-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.no-adaln --cfg.prompt.tokens none --spec.train-backbone False --spec.task-grad-to-backbone False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --spec.train-head False $CENTRED" ;;
   cosmap-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED" ;;
   cosmap-centred) ARM_ARGS="$ARM_ARGS $CENTRED" ;;
