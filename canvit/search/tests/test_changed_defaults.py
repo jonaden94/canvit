@@ -54,3 +54,12 @@ def test_d4_training_refuses_a_picture_init_that_does_not_fit_the_centring(flags
     cmd = tyro.cli(cli.Command, args=PROMPT + ["--cfg.prompt.cosine-map", *flags])
     with pytest.raises(ValueError, match="picture cosine init"):
         cmd.check()
+
+
+def test_d5_the_prompt_modules_follow_the_backbone_and_old_runs_keep_head():
+    cmd = tyro.cli(cli.Command, args=PROMPT)
+    assert cmd.cfg.prompt.optim_group is None and cmd.cfg.prompt.scene_optim_group is None
+    rc = _record(PROMPT, cfg__prompt__optim_group="head", cfg__prompt__scene_optim_group=None)  # exp48-frozen-like
+    cmd, drift = cli.command_from_run_config(rc)
+    assert cmd.cfg.prompt.optim_group == "head" and cmd.cfg.prompt.scene_optim_group == "head"
+    assert drift == ["cfg.prompt.scene_optim_group"]

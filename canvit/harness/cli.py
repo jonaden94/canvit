@@ -564,6 +564,9 @@ CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {
         # D3: the picture-cue cosine map centred by default, with the picture init fitted on it
         "cfg.prompt.cosine_centre": "none",
         "cfg.prompt.cosine_init": [17.9, 12.47, -2.65, 12.96, 7.66, -4.42],
+        # D5: the prompt modules and the kept scene head follow the backbone's optimizer group when it trains
+        "cfg.prompt.optim_group": "head",
+        "cfg.prompt.scene_optim_group": "head",
     },
 }
 

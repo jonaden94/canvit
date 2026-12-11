@@ -580,6 +580,21 @@ def test_prompt_modules_in_the_backbone_group():
         task.trainable_param_groups(model=model, head=head, joint=joint, spec=_frozen(spec))
 
 
+def test_prompt_modules_follow_the_backbone_by_default():
+    """Audit D5 (2026-12-11): optim groups None = the backbone's group when it trains, the heads' when frozen."""
+    from canvit.harness.loop import apply_requires_grad
+    task = _TinyPromptTask(_cfg(), rl=_rl())
+    assert task.cfg.prompt.optim_group is None and task.cfg.prompt.scene_optim_group is None
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    prompt_ids = lambda: {id(q) for q in model.prompt.parameters() if q.requires_grad}  # noqa: E731
+    for spec, group in ((task.default_spec(), "backbone"), (_frozen(task.default_spec()), "head")):
+        apply_requires_grad(model=model, head=head, joint=joint, spec=spec)
+        groups = task.trainable_param_groups(model=model, head=head, joint=joint, spec=spec)
+        assert prompt_ids() and prompt_ids() <= {id(q) for q in groups[group]}
+
+
 # --- the training-free active baseline (row 11, Jonathan 2026-12-07: version (a) only) ---------------------------
 def _pretraining_source():
     """A REAL tiny pretraining model (the producer ``from_pretrained_backbone`` reads) with a grid-G scene head."""

@@ -569,6 +569,9 @@ class SearchRunTask:
         p = self.cfg.prompt
         if self._prompt_mode and p.optim_group == "backbone" and not spec.train_backbone:
             raise ValueError("--cfg.prompt.optim-group backbone needs a trained backbone (--spec.train-backbone)")
+        follow = "backbone" if spec.train_backbone else "head"  # optim groups None (audit D5): follow the backbone
+        prompt_group = p.optim_group or follow
+        scene_group = p.scene_optim_group or follow
         groups: dict[str, list] = {}
         if spec.train_backbone:
             groups["backbone"] = list(model.canvit.parameters())
@@ -578,8 +581,8 @@ class SearchRunTask:
                 for name in ("prompt", "head_cond", "scene"):
                     m = getattr(model, name, None)
                     if m is not None:
-                        group = "backbone" if ((name == "prompt" and p.optim_group == "backbone")
-                                               or (name == "scene" and p.scene_optim_group == "backbone")) else "head"
+                        group = "backbone" if ((name == "prompt" and prompt_group == "backbone")
+                                               or (name == "scene" and scene_group == "backbone")) else "head"
                         if group not in groups:
                             raise ValueError(f"--cfg.prompt: the {name} modules in the {group} group, but that "
                                              "group does not train (--spec.train-backbone)")

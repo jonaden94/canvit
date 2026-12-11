@@ -118,10 +118,12 @@ class PromptConfig:
     policy_lr: float | None = None
     """Optional separate LRs (backbone; heads incl. the prompt modules; policy). None = ``peak_lr``, the ONE LR of
     all groups by default (decision 6). See the comment in ``SearchRunTask._prompt_spec``."""
-    optim_group: Literal["head", "backbone"] = "head"
+    optim_group: Literal["head", "backbone"] | None = None
     """The optimizer group of the prompt modules (``model.prompt``: the AdaLN modulations, the text projection, the
     prompt token's encoder): 'head' = the heads' LR (as exp48); 'backbone' = the backbone's LR, weight decay and
-    schedule (needs a trained backbone). The FiLM ``head_cond`` stays with the heads either way. exp48-ft
+    schedule (needs a trained backbone). None (default since 2026-12-11, audit D5; was 'head') = 'backbone' when the
+    backbone trains, else 'head' (every final run's choice); runs recorded before keep theirs
+    (``cli.CHANGED_DEFAULTS``). The FiLM ``head_cond`` stays with the heads either way. exp48-ft
     (2026-12-05): the AdaLN at the heads' LR 4e-4 kept ft from learning and grew block 0's input ~3,000x; at the
     backbone's 1e-5 ft learned below frozen's loss (canvit_claude/canvit/search/release_v4/plan.md section 0)."""
     bptt_chunk: int | None = 2
@@ -165,10 +167,11 @@ class PromptConfig:
     """Row 15 exp51c (Jonathan 2026-12-08): w_pi LEARNED, as log w_pi per prompt type (a parameter on the policy's
     scorer, so policy optimizer group, LR, clipping, checkpoint), initialised at log ``policy_residual``. Off
     (default): w_pi fixed."""
-    scene_optim_group: Literal["head", "backbone"] = "head"
+    scene_optim_group: Literal["head", "backbone"] | None = None
     """The optimizer group of the kept scene head (norm + proj; its standardizer is a buffer): 'head' = the heads'
     LR (as before), 'backbone' = the backbone's (it is pretrained, and the cosine map's zero-shot quality rests on
-    it)."""
+    it). None (default since 2026-12-11, audit D5; was 'head') = as ``optim_group``: 'backbone' when the backbone
+    trains, else 'head'."""
     best_prompt_type: Literal["mean", "text", "visual"] = "mean"
     """Which prompt type's mean found rate selects the best checkpoint (open for the owner)."""
     v100_math_sdpa: bool = False
