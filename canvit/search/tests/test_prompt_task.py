@@ -1074,3 +1074,45 @@ def test_presence_readout_refusals():
     task = _TinyPromptTask(replace(_cfg(), presence_readout="top_cos"), rl=_rl(reward="fractional"))
     with pytest.raises(ValueError, match="cosine-map"):
         task.build_model(torch.device("cpu"))
+
+
+def test_val_and_train_log_what_the_model_has(monkeypatch, tmp_path):
+    """Audit 2026-12-11: a cosine-map run without --cfg.prompt.eval-cosine-baseline and without distillation still
+    logs the cosine keys (L3), the presence head's AUC (L1), scene_cos (L2: it keeps the scene head) and learned w_pi
+    (L5) to the tracker; training logs the unweighted loss terms per branch (L4)."""
+    import canvit.core.teacher as teacher_mod
+    monkeypatch.setattr(teacher_mod, "load_teacher", lambda *a, **k: _FakeTeacher())
+    cfg = _cfg(visual_share=0.5, cosine_map=True, policy_residual=(4.0, 2.0), policy_residual_learn=True)
+    assert not cfg.prompt.eval_cosine_baseline and cfg.prompt.distill_weight == 0
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                        step=0, joint=joint, run_dir=tmp_path)
+    for ty in ("text", "visual"):
+        for k in ("found_cos_t2_policy", "presence_auc_cos_t2_policy", "presence_auc_t2_policy",
+                  "scene_cos_t2_policy"):
+            assert f"{ty}/{k}" in out, k
+    assert any(k.endswith("w_pi_text") for k in out) and any(k.endswith("w_pi_visual") for k in out)
+    last = _run(_TinyPromptTask(cfg, rl=_rl(reward="fractional")), n_steps=2)
+    assert {"full/heatmap_loss", "full/presence_loss"} <= set(last)
+    assert all(torch.isfinite(torch.as_tensor(last[k])) for k in ("full/heatmap_loss", "full/presence_loss"))
+
+
+def test_the_checkpoint_records_the_centring_and_a_mismatch_warns(monkeypatch, caplog):
+    """Audit D11: a cosine-map model's model_config records cosine_centre; loading it under another centring warns
+    (eval with another centring is legitimate, e.g. centred eval of a plain-trained run, so no refusal)."""
+    from canvit.search import model as model_mod
+    monkeypatch.setattr(model_mod, "load_pretraining", lambda repo: _pretraining_source())
+    cfg = replace(_cfg(visual_share=0.5, cosine_map=True), scene_size=G * 16)
+    task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
+    model = SearchRunTask._build_prompt_model(task, torch.device("cpu"), None)
+    mc = task.model_config(model)
+    assert mc["prompt_kw"]["cosine_centre"] == "visual"
+    with caplog.at_level("WARNING", logger="canvit.search.task"):
+        SearchRunTask._build_prompt_model(task, torch.device("cpu"), mc)
+        assert "cosine-centre" not in caplog.text
+        mc["prompt_kw"]["cosine_centre"] = "none"
+        SearchRunTask._build_prompt_model(task, torch.device("cpu"), mc)
+        assert "trained with --cfg.prompt.cosine-centre none" in caplog.text

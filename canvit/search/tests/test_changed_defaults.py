@@ -88,3 +88,10 @@ def test_d6_the_task_resolves_the_reward_without_the_cli():
     from canvit.search.task import SearchRunTask
     assert SearchRunTask(SearchConfig()).rl.reward == "terminal"
     assert SearchRunTask(SearchConfig(dataset="release", prompt=PromptConfig(cue="prompt"))).rl.reward == "fractional"
+
+
+def test_d1_training_refuses_an_ignored_policy_lr():
+    tyro.cli(cli.Command, args=PROMPT + ["--rl.policy-lr", "4e-4"]).check()  # = the LR used
+    tyro.cli(cli.Command, args=PROMPT).check()  # the untouched default
+    with pytest.raises(ValueError, match="policy-lr"):
+        tyro.cli(cli.Command, args=PROMPT + ["--rl.policy-lr", "1e-3"]).check()

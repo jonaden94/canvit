@@ -14,7 +14,7 @@ import logging
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -22,7 +22,7 @@ from torch import Tensor, nn
 
 from canvit.core import RecurrentState, Viewpoint
 from canvit.core.patcher.foveated import fix_backbone_retina
-from canvit.harness.rollout import GlimpseOut, TaskLoss
+from canvit.harness.rollout import GlimpseOut
 from canvit.harness.rollout.episode import consumes_full_image
 from canvit.harness.rollout.selector import RandomSelector
 from canvit.harness.rollout.viewpoint import ViewpointType
@@ -137,7 +137,7 @@ class BoundSearchTask:
         pres = self.model.search_head(readout.float(), self.cue())[1]
         return torch.where(self.present, pres.float(), -pres.float())
 
-    def step_loss(self, readout: Tensor) -> TaskLoss:
+    def step_loss(self, readout: Tensor) -> SearchLoss:
         heat, pres = self.model.search_head(readout.float(), self.cue())
         kl = per_image_loss(heat, self.target)
         tp = self.present
@@ -145,17 +145,34 @@ class BoundSearchTask:
             loss = kl.mean()  # target-present only: the expression from before the TA option
         else:
             loss = kl[tp].mean() if bool(tp.any()) else kl.sum() * 0.0
+        terms = {"heatmap_loss": loss.detach()}
         if pres is not None:
             c = self.cfg
             pl = presence_loss(pres, tp, kind=c.presence_loss, gamma=c.presence_focal_gamma)
             loss = loss + c.presence_weight * pl.mean()
+            terms["presence_loss"] = pl.mean().detach()
         if self.scene_target is not None:  # decision 7: the pretraining objective as a second loss
             scene = self.model.predict_scene(readout.float())
-            loss = loss + self.cfg.prompt.distill_weight * F.mse_loss(scene.float(), self.scene_target)
+            mse = F.mse_loss(scene.float(), self.scene_target)
+            loss = loss + self.cfg.prompt.distill_weight * mse
+            terms["distill_loss"] = mse.detach()
         if self.grad_touch is not None:  # once per step: a zero term that reaches every listed parameter
             loss = loss + 0.0 * sum(p.sum() for p in self.grad_touch)
             self.grad_touch = None
-        return TaskLoss(combined=loss)
+        return SearchLoss(combined=loss, terms=terms)
+
+    @staticmethod
+    def glimpse_metrics(loss: SearchLoss) -> dict[str, Tensor]:
+        """The loss terms (unweighted: heatmap KL, presence, distillation MSE), summed per glimpse and averaged over
+        the branch by the engine, EMA-smoothed by the loop: ``train/<branch>/<term>`` (audit L4, 2026-12-11)."""
+        return loss.terms
+
+
+class SearchLoss(NamedTuple):
+    """``step_loss``: the combined loss the engine backpropagates, plus its terms for logging (``glimpse_metrics``)."""
+
+    combined: Tensor
+    terms: dict[str, Tensor]
 
 
 def sdpa_guard(capability: tuple[int, int] | None, *, backprop_through_backbone: bool, math_sdpa: bool) -> bool:
@@ -214,6 +231,13 @@ class SearchRunTask:
     @property
     def _prompt_mode(self) -> bool:
         return self.cfg.prompt.cue == "prompt"
+
+    @property
+    def _cosine_eval(self) -> bool:
+        """Validation computes the cosine map's metrics (``found_cos*``, ``presence_auc_cos``): with the training-free
+        baseline flag, or whenever the model has the map anyway (``cosine_map``; audit L3, 2026-12-11)."""
+        p = self.cfg.prompt
+        return self._prompt_mode and (p.eval_cosine_baseline or p.cosine_map)
 
     @property
     def _random_length(self) -> bool:
@@ -396,6 +420,10 @@ class SearchRunTask:
         if prior_model_config and "canvit" in prior_model_config:
             if prior_model_config.get("prompt_kw") is None:
                 raise ValueError("--cfg.prompt.cue prompt, but the checkpoint is a class-cued search model")
+            trained = prior_model_config["prompt_kw"].get("cosine_centre")  # audit D11; absent before 2026-12-11
+            if trained is not None and trained != p.cosine_centre:
+                log.warning("the checkpoint's cosine map was trained with --cfg.prompt.cosine-centre %s, this run uses "
+                            "%s: its map, heads and policy now see another map", trained, p.cosine_centre)
             return CanViTForVisualSearch.from_model_config(prior_model_config).to(device)
         if not c.model_repo:
             raise ValueError("--cfg.model-repo is required: the pretrained FOVEATED CanViT (training .pt).")
@@ -407,6 +435,7 @@ class SearchRunTask:
                      "condition_heads": p.condition_heads, "scene_grid": c.scene_size // 16 if keep_scene else None}
         if p.cosine_map:  # absent otherwise: model_config as before
             prompt_kw["cosine_map"] = list(p.cosine_init)
+            prompt_kw["cosine_centre"] = p.cosine_centre  # record only (audit D11): the config sets the model's
         return CanViTForVisualSearch.from_pretrained_backbone(
             c.model_repo, n_classes=None, prompt_kw=prompt_kw, **self._head_kw()).to(device)
 
@@ -870,7 +899,7 @@ class SearchRunTask:
                                                             "fix_overlap", "fix_cell", "cos_in", "cos_overlap",
                                                             "cos_cell", "cos_max", "scene_cos", "saccade_len")}
         prev_centre: list[Tensor] = []  # the previous fixation, for the saccade length
-        cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
+        cosine = self._cosine_eval
         frac = self.cfg.overlap_box_frac
         visited = torch.zeros(B, cg * cg, dtype=torch.bool, device=images.device)
         last_logits: list[Tensor] = []
@@ -1007,7 +1036,9 @@ class SearchRunTask:
         per, full, out = self._evaluate_retinas(model, kw, policies=policies)
         flat = {**full, **{f"{name}/{k}": v for name, d in per.items() for k, v in d.items()}}
         if joint is not None and self._prompt_mode and self.cfg.prompt.policy_residual_learn:  # exp51c's w_pi
-            flat |= dict(zip(("w_pi_text", "w_pi_visual"), joint.scorer.residual_log_w.detach().exp().tolist()))
+            w_pi = dict(zip(("w_pi_text", "w_pi_visual"), joint.scorer.residual_log_w.detach().exp().tolist()))
+            flat |= w_pi
+            out |= w_pi  # also to the tracker (audit L5)
         if self._cs18_on(joint):  # the zero-shot test next to the release val (cfg.eval_cs18)
             t_cs = time.perf_counter()
             kw_cs = kw | dict(val_loader=self._cs18_val_loader())
@@ -1175,11 +1206,12 @@ class SearchRunTask:
         crit = {"found": ("argmax_in", False), f"found_{pct}": ("argmax_overlap", False),
                 "found_cell": ("argmax_cell", False),
                 "hit": ("fix_in", True), f"hit_{pct}": ("fix_overlap", True), "hit_cell": ("fix_cell", True)}
-        if self._prompt_mode and self.cfg.prompt.eval_cosine_baseline:
+        cosine = self._cosine_eval
+        if cosine:
             crit |= {"found_cos": ("cos_in", False), f"found_cos_{pct}": ("cos_overlap", False),
                      "found_cos_cell": ("cos_cell", False)}
-        distill = self._prompt_mode and self.cfg.prompt.distill_weight > 0
-        cosine = self._prompt_mode and self.cfg.prompt.eval_cosine_baseline
+        # scene_cos whenever the model keeps the scene head (audit L2, 2026-12-11; was: distill runs only)
+        distill = self._prompt_mode and getattr(model, "scene", None) is not None
         # presence AUCs (cosine baseline): per rule and glimpse, the scores of every trial, and the labels
         auc_cos: dict[str, list[list[Tensor]]] = {p: [[] for _ in range(T)] for p in policies}
         auc_head: dict[str, list[list[Tensor]]] = {p: [[] for _ in range(T)] for p in policies}
@@ -1221,8 +1253,7 @@ class SearchRunTask:
                 scene_target = self._teacher_scene(images, model) if distill else None
                 n_tp += int(present.sum())
                 n_ta += int((~present).sum())
-                if cosine:
-                    auc_labels.append(present.cpu())
+                auc_labels.append(present.cpu())
                 for p in policies:
                     record = [] if (do_viz and vb == 0) else None
                     kw = dict(model=model, images=images, targets=targets, boxes=boxes, T=T, cg=cg, amp=amp,
@@ -1243,11 +1274,11 @@ class SearchRunTask:
                     s = sums[p]
                     if distill:
                         scene_cos[p] += chk["scene_cos"][T - 1].sum().item()
-                    if cosine:
-                        for t in range(T):
+                    for t in range(T):  # presence AUCs: the head's whenever it exists (audit L1), the map's
+                        if cosine:
                             auc_cos[p][t].append(chk["cos_max"][t].float().cpu())
-                            if pres[t] is not None:
-                                auc_head[p][t].append(pres[t].float().cpu())
+                        if pres[t] is not None:
+                            auc_head[p][t].append(pres[t].float().cpu())
                     reached = {c: torch.zeros_like(present) for c in crit}
                     for t in range(T):
                         said = pres[t] > 0 if pres[t] is not None else None  # p(present) > 0.5
@@ -1310,10 +1341,11 @@ class SearchRunTask:
                 full[f"saccade_len_t{t}_{p}"] = s["sac"][t] / max(n, 1)
             if T > 1:
                 full[f"saccade_len_{p}"] = sum(s["sac"][1:]) / max(n * (T - 1), 1)
-            if cosine and auc_labels:
+            if auc_labels:
                 labels = torch.cat(auc_labels)
                 for t in range(T):
-                    full[f"presence_auc_cos_t{t}_{p}"] = roc_auc(torch.cat(auc_cos[p][t]), labels)
+                    if cosine:
+                        full[f"presence_auc_cos_t{t}_{p}"] = roc_auc(torch.cat(auc_cos[p][t]), labels)
                     if auc_head[p][t]:
                         full[f"presence_auc_t{t}_{p}"] = roc_auc(torch.cat(auc_head[p][t]), labels)
         band_keys: list[str] = []

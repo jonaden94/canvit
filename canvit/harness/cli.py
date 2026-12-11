@@ -510,6 +510,11 @@ class SearchCmd:
         Audit D4: the cosine map's picture init must fit its centring; the two defaults' picture entries are refused
         with the other centring (a run that set one of the two and forgot the other)."""
         p = self.cfg.prompt
+        used = p.policy_lr if p.policy_lr is not None else self.cfg.peak_lr
+        if (p.cue == "prompt" and self.rl.policy_lr != used
+                and self.rl.policy_lr != JointPolicyConfig.__dataclass_fields__["policy_lr"].default):
+            raise ValueError(f"--rl.policy-lr {self.rl.policy_lr} is not used by prompt-cued search: its policy LR is "
+                             f"--cfg.prompt.policy-lr, else --cfg.peak-lr ({used}); set that (audit D1)")
         if not p.cosine_map or p.cosine_centre == "all":
             return
         plain, centred = (12.96, 7.66, -4.42), (18.0, 10.0, -3.57)
