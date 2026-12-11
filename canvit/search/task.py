@@ -358,10 +358,14 @@ class SearchRunTask:
             raise ValueError("--cfg.model-repo is required: a pretrained FOVEATED CanViT (HF id, local HF "
                              "dir or training .pt).")
         else:
+            if c.presence_readout == "top_cos":
+                raise ValueError("--cfg.presence-readout top_cos adds the cosine map at the top cell: prompt-cued "
+                                 "search with --cfg.prompt.cosine-map only")
             model = CanViTForVisualSearch.from_pretrained_backbone(
                 c.model_repo, n_classes=len(self._classes()), cond_dim=c.cond_dim, kind=c.head,
                 width=c.head_width, block_layers=c.head_block_layers, dropout=c.dropout,
                 presence=c.condition == "both", levels=c.head_levels,
+                **({"presence_readout": c.presence_readout} if c.presence_readout != "mean" else {}),
             ).to(device)
         if not consumes_full_image(model):
             raise ValueError(f"the search task supports FOVEATED backbones only; {c.model_repo} has patcher "
@@ -410,6 +414,13 @@ class SearchRunTask:
         c, p = self.cfg, self.cfg.prompt
         kw = dict(cond_dim=c.cond_dim, kind=c.head, width=c.head_width, block_layers=c.head_block_layers,
                   dropout=c.dropout, presence=c.condition == "both", levels=c.head_levels)
+        if c.presence_readout != "mean":  # only when on: default checkpoints keep their head_kw
+            if c.head == "xattn":
+                raise ValueError("--cfg.presence-readout top_* needs a FiLM head (unet / linear), not xattn")
+            if c.presence_readout == "top_cos" and not p.cosine_map:
+                raise ValueError("--cfg.presence-readout top_cos adds the cosine map at the top cell: needs "
+                                 "--cfg.prompt.cosine-map")
+            kw["presence_readout"] = c.presence_readout
         if c.head == "xattn":
             if not p.condition_heads:
                 raise ValueError("--cfg.head xattn reads the prompt as its query: --cfg.prompt.no-condition-heads "

@@ -131,6 +131,17 @@ class CanViTForVisualSearch(nn.Module):
             cond = self.head_cond(cue.vec)
         else:
             cond = cue.vec.new_zeros(cue.vec.shape[0], self.head_kw.get("cond_dim", 64))
+        if self.head.presence_readout != "mean":  # exp52c: presence read at the final heatmap's top cell
+            if self.cos_w is None:
+                assert self.head.presence_readout == "top_nocos", "top_cos needs the cosine map"
+                return self.head(x, None, cond=cond)
+            c = self.cosine_map(x, cue)
+            w = self.cos_w[cue.visual.long()]
+            heat, pres = self.head(x, None, cond=cond, heat_add=w[:, 0, None, None] * c)
+            if pres is not None and self.head.presence_readout == "top_cos":  # cosine at that same cell
+                top = heat.detach().flatten(1).argmax(-1)
+                pres = pres + w[:, 1] * c.flatten(1).gather(1, top[:, None])[:, 0] + w[:, 2]
+            return heat, pres
         heat, pres = self.head(x, None, cond=cond)
         if self.cos_w is not None:  # cosine_map: the learned part adds to the zero-shot map
             c = self.cosine_map(x, cue)

@@ -283,6 +283,12 @@ class SearchConfig:
     """``shared`` only: the policy reads a detached copy, so only the task loss trains it."""
     dropout: float = 0.0
     """Dropout2d before the head's output conv. Off by default."""
+    presence_readout: Literal["mean", "top_cos", "top_nocos"] = "mean"
+    """What the learned presence Linear reads (FiLM heads). ``mean``: the head's last feature map averaged over all
+    cells (Haoze; can use scene context). ``top_cos`` / ``top_nocos`` (row 27 exp52c, Jonathan 2026-12-11): that
+    map at ONE cell, the argmax of the final heatmap logits (with ``cosine_map``: head + w_h * c), no gradient
+    through the choice. ``top_cos``: presence = Linear(h_top) + w_p * c_top + b_p (needs ``cosine_map``; replaces
+    w_p * max c); ``top_nocos``: presence = Linear(h_top) only, the cosine map still enters the heatmap."""
 
     # --- loss --------------------------------------------------------------------
     loss: Literal["kl_gaussian", "nll_point"] = "kl_gaussian"

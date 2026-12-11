@@ -55,6 +55,11 @@
 #   (cosmap-distill-nocond) + the centred picture cosine and picture init refit of exp51e; 40k steps)
 #   | residual-learn-distill-nocond-centred (row 24, c3, Jonathan 2026-12-10 02:0x via canvit_manager: = exp51d-centred
 #   (cosmap-distill-nocond-centred) + the residual policy with learned w_pi, init as residual-learn-distill-centred)
+#   | exp52c-top-cos / exp52c-top-nocos (+ -presrew) / exp52c-presrew (row 27 exp52c, c4, Jonathan 2026-12-11 via
+#   canvit_manager: = cosmap-distill-nocond-centred (run 7) + presence read at the final heatmap's top cell
+#   (--cfg.presence-readout top_cos: Linear(h_top) + w_p c_top + b_p; top_nocos: Linear(h_top) only) and/or the
+#   presence reward (-presrew: --rl.presence-reward add --rl.presence-reward-form logit); run name = ARM-v5-sSEED;
+#   MAX_STEPS=40000; record canvit_claude/canvit/search/presence_zeroshot/)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -67,6 +72,7 @@ RUN_NAME=exp51-$ARM-v5-s$SEED
 # with init 9.02); the cosine init itself is in the config ($CENTRED). Plain arms keep their names (their runs exist).
 case $ARM in *-centred) RUN_NAME=exp51-$ARM-final-v5-s$SEED ;; esac
 case $ARM in class-cs18train) RUN_NAME=exp51-$ARM-s$SEED ;; esac
+case $ARM in exp52c-*) RUN_NAME=$ARM-v5-s$SEED ;; esac
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -123,6 +129,11 @@ case $ARM in
   residual-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED --cfg.prompt.policy-residual 100.3 42.7 --rl.entropy-target ${ENT:-4.0}" ;;
   residual-learn-distill-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 $CENTRED --cfg.prompt.policy-residual 100.3 42.7 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
   residual-learn-distill-nocond-centred) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.prompt.policy-residual 100.3 42.7 --cfg.prompt.policy-residual-learn --rl.entropy-target ${ENT:-4.0}" ;;
+  exp52c-top-cos) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_cos" ;;
+  exp52c-top-nocos) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_nocos" ;;
+  exp52c-top-cos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_cos --rl.presence-reward add --rl.presence-reward-form logit" ;;
+  exp52c-top-nocos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_nocos --rl.presence-reward add --rl.presence-reward-form logit" ;;
+  exp52c-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --rl.presence-reward add --rl.presence-reward-form logit" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps

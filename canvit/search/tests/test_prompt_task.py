@@ -997,3 +997,65 @@ def test_cosine_centre_trains_with_the_centred_map():
     last = _run(task2, n_steps=3)
     assert task2.built.cosine_centre == "visual"
     assert torch.isfinite(torch.tensor(last["total_loss"]))
+
+
+
+@pytest.mark.parametrize("readout", ["top_cos", "top_nocos"])
+def test_presence_readout_top_cell(readout):
+    """--cfg.presence-readout top_cos / top_nocos (row 27 exp52c): the presence Linear reads the head's last feature
+    map at the argmax cell of the FINAL heatmap (head + w_h * c), per trial; top_cos adds w_p * c at that same cell +
+    b_p, top_nocos nothing; the heatmap is unchanged; no presence gradient reaches the heatmap's output conv or w_h;
+    trains with finite losses."""
+    cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0, 5.0, 2.0, -0.5))
+    task = _TinyPromptTask(replace(cfg, presence_readout=readout), rl=_rl(reward="fractional"))
+    model, _ = task.build_model(torch.device("cpu"))
+    ref, _ = _TinyPromptTask(cfg, rl=_rl(reward="fractional")).build_model(torch.device("cpu"))
+    assert model.head_kw["presence_readout"] == readout and "presence_readout" not in ref.head_kw
+    torch.manual_seed(1)
+    for p_ in (model.head.out.weight, model.head.out.bias, model.head.presence.weight, model.head.presence.bias):
+        p_.data.normal_()  # zero at init: make both learned parts non-trivial
+    ref.load_state_dict(model.state_dict())
+    feats = {}
+    model.head.post.register_forward_hook(lambda m, i, o: feats.__setitem__("h", o))
+    b = _batch(6, seed=3)
+    cue = resolve_cue(model, task._cue_of(b, torch.device("cpu"), model))
+    x = torch.randn(6, G, G, model.canvit.canvas_dim)
+    heat, pres = model.search_head(x, cue)
+    heat_ref, pres_ref = ref.search_head(x, cue)
+    assert torch.equal(heat, heat_ref)  # the heatmap does not change
+    c = model.cosine_map(x, cue)
+    w = model.cos_w[cue.visual.long()]
+    want = []
+    for i in range(6):  # the formula, one trial at a time
+        r, k = divmod(int(heat[i].argmax()), G)
+        assert heat[i, r, k] == heat[i].max()
+        p_i = model.head.presence(feats["h"][i, :, r, k])[0]
+        if readout == "top_cos":
+            p_i = p_i + w[i, 1] * c[i, r, k] + w[i, 2]
+        want.append(p_i)
+    assert torch.allclose(pres, torch.stack(want), atol=1e-5)
+    assert not torch.allclose(pres, pres_ref, atol=1e-3)  # differs from the mean readout
+    pres.sum().backward()
+    assert model.head.out.weight.grad is None or not model.head.out.weight.grad.any()  # no gradient via the choice
+    assert model.head.presence.weight.grad.ne(0).any()
+    g = model.cos_w.grad
+    if readout == "top_cos":
+        assert g[:, 0].eq(0).all() and g[:, 1:].ne(0).any()
+    else:
+        assert g is None or not g.any()
+    rl = _rl(reward="fractional", reward_center="running_mean", reward_scale="running_std", presence_reward="add",
+             presence_reward_form="logit")  # the exp52c *-presrew arms
+    last = _run(_TinyPromptTask(replace(cfg, presence_readout=readout), rl=rl), n_steps=3)
+    assert torch.isfinite(torch.tensor(last["total_loss"]))
+
+
+def test_presence_readout_refusals():
+    from canvit.search.head import SearchHead
+    with pytest.raises(ValueError, match="presence readout"):
+        SearchHead(canvas_dim=8, n_classes=2, presence=True, presence_readout="max")
+    task = _TinyPromptTask(replace(_cfg(), head="xattn", presence_readout="top_nocos"), rl=_rl(reward="fractional"))
+    with pytest.raises(ValueError, match="FiLM head"):
+        task.build_model(torch.device("cpu"))
+    task = _TinyPromptTask(replace(_cfg(), presence_readout="top_cos"), rl=_rl(reward="fractional"))
+    with pytest.raises(ValueError, match="cosine-map"):
+        task.build_model(torch.device("cpu"))

@@ -28,14 +28,24 @@ class SearchHead(nn.Module):
     log p(present) - log p(absent) (his two-way softmax, written as a sigmoid). No LSTM: the
     canvas already carries the evidence across glimpses.
 
+    ``presence_readout`` 'top_cos' / 'top_nocos' (row 27 exp52c, Jonathan 2026-12-11): the presence Linear reads the
+    feature vector of ONE cell instead of the mean: the argmax of the FINAL heatmap logits (this head's logits +
+    ``heat_add``, the caller's w_h * cosine map), per trial; no gradient through the choice. Whether the cosine map
+    adds to presence ('cos': at that same cell) is the caller's part (``CanViTForVisualSearch.search_head``).
+    'mean' (default) = unchanged.
+
     ``embed`` is the task's target embedding; with ``embedding='shared'`` the policy reads it
     too (``policy_embedding``)."""
 
     def __init__(self, *, canvas_dim: int, n_classes: int | None, cond_dim: int = 64,
                  kind: Literal["unet", "linear"] = "unet", width: int = 64, block_layers: int = 2,
-                 dropout: float = 0.0, presence: bool = False, levels: int = N_UNET_ENC):
+                 dropout: float = 0.0, presence: bool = False, levels: int = N_UNET_ENC,
+                 presence_readout: Literal["mean", "top_cos", "top_nocos"] = "mean"):
         super().__init__()
+        if presence_readout not in ("mean", "top_cos", "top_nocos"):
+            raise ValueError(f"unknown presence readout {presence_readout!r}: mean / top_cos / top_nocos")
         self.kind = kind
+        self.presence_readout = presence_readout
         self.levels = levels
         # None: prompt-cued search, the caller hands the FiLM condition to forward (``cond``).
         self.embed = nn.Embedding(n_classes, cond_dim) if n_classes is not None else None
@@ -52,7 +62,8 @@ class SearchHead(nn.Module):
         self.out = nn.Conv2d(width, 1, 1)
         self.presence = nn.Linear(width, 1) if presence else None
 
-    def forward(self, x: Tensor, target: Tensor | None, cond: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
+    def forward(self, x: Tensor, target: Tensor | None, cond: Tensor | None = None,
+                heat_add: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
         b, g, g2, _ = x.shape
         assert g == g2, f"square canvas expected, got {g}x{g2}"
         if self.kind == "unet":
@@ -67,6 +78,16 @@ class SearchHead(nn.Module):
         if self.kind == "unet":
             h = unet_forward(h, self.enc, self.dec, film=(self.film_enc, self.film_dec), cond=cond)
             h = self.post(h)
+        if self.presence_readout != "mean":
+            heat = self.out(self.dropout(h))[:, 0]
+            if heat_add is not None:
+                heat = heat + heat_add
+            pres = None
+            if self.presence is not None:
+                top = heat.detach().flatten(1).argmax(-1)  # [B] the final heatmap's top cell
+                pres = self.presence(h.flatten(2)[torch.arange(b, device=h.device), :, top])[:, 0]
+            return heat, pres
+        assert heat_add is None, "heat_add is for the top-cell presence readout only"
         pres = self.presence(h.mean(dim=(2, 3)))[:, 0] if self.presence is not None else None
         return self.out(self.dropout(h))[:, 0], pres
 
