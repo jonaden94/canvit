@@ -223,12 +223,12 @@ class SearchRunTask:
 
     @property
     def best_metric(self) -> str:
-        """Last-glimpse ``found`` (the task head's argmax inside the target box) under the
-        learned policy, or under random fixations when no policy is trained (``--preset probe``)."""
-        last = self.cfg.n_timesteps - 1
-        if self._prompt_mode:  # decisions 8 + 2026-12-02: the mean cell-criterion found rate over t1..t(T-1)
-            return "found_cell_mean_policy" if self._joint is not None else "found_cell_mean_random"
-        return f"found_t{last}_policy" if self._joint is not None else f"found_t{last}_random"
+        """The mean cell-criterion found rate over t1..t(T-1) (``found_cell_mean``: the task head's argmax cell
+        overlaps the target box) under the learned policy, or under random fixations when no policy is trained
+        (``--preset probe``). Prompt-cued: decisions 8 + 2026-12-02. Class-cued since 2026-12-11 (audit D2; the main
+        metric is found_cell, Jonathan 2026-12-09); before: last-glimpse ``found`` (centre criterion), so a class-cued
+        run resumed across this change starts a new best."""
+        return "found_cell_mean_policy" if self._joint is not None else "found_cell_mean_random"
 
     # --- capabilities & defaults ------------------------------------------
     def caps(self):
@@ -1089,15 +1089,21 @@ class SearchRunTask:
         """One validation (one retina): a single :meth:`_evaluate_pass`, or for prompt-cued search one per prompt
         type, with ``<type>/`` keys and the plain keys = their mean (see :meth:`evaluate`)."""
         T = self.cfg.n_timesteps
-        if not self._prompt_mode:
-            return self._evaluate_pass(**kw, policies=policies, viz_prefix=viz_prefix)
-        per = {ty: self._evaluate_pass(**kw, policies=policies, prompt_type=ty, viz_prefix=viz_prefix)
-               for ty in self._eval_prompt_types()}
-        for ty, (f, o) in per.items():
+
+        def add_means(f, o):
             for p in policies:
                 for c in ("found", "found_cell"):
                     f[f"{c}_mean_{p}"] = o[f"{c}_mean_{p}"] = sum(
                         f[f"{c}_t{t}_{p}"] for t in range(1, T)) / max(T - 1, 1)
+
+        if not self._prompt_mode:
+            f, o = self._evaluate_pass(**kw, policies=policies, viz_prefix=viz_prefix)
+            add_means(f, o)  # class-cued too since 2026-12-11 (audit D2: best_metric)
+            return f, o
+        per = {ty: self._evaluate_pass(**kw, policies=policies, prompt_type=ty, viz_prefix=viz_prefix)
+               for ty in self._eval_prompt_types()}
+        for f, o in per.values():
+            add_means(f, o)
         full, out = {}, {}
         for ty, (f, o) in per.items():
             full |= {f"{ty}/{k}": v for k, v in f.items()}

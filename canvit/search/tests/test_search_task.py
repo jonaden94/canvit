@@ -63,7 +63,7 @@ def test_joint_search_trains_end_to_end(fake_cs18, embedding):
     # the policy actually trained: its FiLM generators left their zero init
     gen = task._joint.scorer.film_in.gen.net[-1].weight
     assert gen.abs().sum() > 0
-    assert task.best_metric == "found_t2_policy"  # n_timesteps 3
+    assert task.best_metric == "found_cell_mean_policy"  # class-cued too since audit D2 (2026-12-11)
 
 
 def test_evaluate_reports_all_policies(fake_cs18):
@@ -138,6 +138,8 @@ def test_eval_writes_every_metric_to_jsonl_and_an_overview_to_the_tracker(fake_c
         for k in (f"found_t{t}_policy", f"found_t{t}_random", f"hit_t{t}_policy"):
             assert ov[k] == full[k], k
     assert ov["found_gain_t2_policy_vs_random"] == pytest.approx(full["found_t2_policy"] - full["found_t2_random"])
+    mean = (full["found_cell_t1_policy"] + full["found_cell_t2_policy"]) / 2
+    assert full["found_cell_mean_policy"] == pytest.approx(mean)  # audit D2: class-cued has the means too
     for k in ("found_t2_greedy", "hit_10_percent_t2_policy", "correct_found_t2_random",
               "presence_acc_t2_policy", "loss_t2_policy"):
         assert ov[k] == full[k], k
