@@ -78,8 +78,8 @@ case $ARM in class-cs18train) RUN_NAME=exp51-$ARM-s$SEED ;; esac
 case $ARM in exp52c-*) RUN_NAME=$ARM-v5-s$SEED ;; esac
 case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 # exp52a-<twin arm> (row 28, Jonathan 2026-12-11 ~19:2x via canvit_manager): the twin arm's recipe 1:1 on basic-v6
-# (release_dir is the only config change; the hard share comes from basic-v6's meta.json). Twins: cosmap-distill-centred
-# (run 6), cosmap-distill-nocond-frozen-centred (run 8), exp52c-top-cos (exp52c A0). Run name exp52a-<twin>-v6-sSEED.
+# (release_dir is the only config change; the hard share comes from basic-v6's meta.json). Twins (Jonathan's set, run 7's
+# exp52c variants): exp52c-top-cos (A0), exp52c-top-cos-presrew (A1), exp52c-presrew (R). Run name exp52a-<twin>-v6-sSEED.
 V6=""
 case $ARM in exp52a-*) V6=1; RUN_NAME=$ARM-v6-s$SEED; ARM=${ARM#exp52a-} ;; esac
 LR=0.0004
