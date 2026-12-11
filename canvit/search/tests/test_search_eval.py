@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 import torch
+import tyro
 
-from canvit.harness.cli import command_from_run_config, run_config_of
+from canvit.harness.cli import Command, command_from_run_config, run_config_of
 from canvit.harness.evaluate import SearchEval, evaluate, parse
 from canvit.harness.run import RunSettings, run
 from canvit.search.task import SearchRunTask
@@ -49,7 +50,7 @@ def trained(fake_cs18, tmp_path_factory):
     root, _ = fake_cs18
     run_dir = tmp_path_factory.mktemp("logs") / "g" / "tiny"
     argv = _argv(root, run_dir)
-    cmd, drift = command_from_run_config({"argv": argv})
+    cmd, drift = command_from_run_config(run_config_of(tyro.cli(Command, args=argv), argv))  # as a run records it
     task = _RecordingTinyTask(_cfg(root), rl=_rl())
     assert task.cfg == replace(cmd.cfg, run_group=task.cfg.run_group, logs_dir=task.cfg.logs_dir)
     assert task.rl == cmd.rl

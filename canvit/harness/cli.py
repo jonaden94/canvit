@@ -501,6 +501,22 @@ class SearchCmd:
     def lr_wd(self) -> tuple[float, float]:
         return self.cfg.peak_lr, self.cfg.weight_decay
 
+    def check(self) -> None:
+        """Refusals for TRAINING only (``main``, after ``restore_changed_defaults``; evaluation may mix on purpose).
+        Audit D4: the cosine map's picture init must fit its centring; the two defaults' picture entries are refused
+        with the other centring (a run that set one of the two and forgot the other)."""
+        p = self.cfg.prompt
+        if not p.cosine_map or p.cosine_centre == "all":
+            return
+        plain, centred = (12.96, 7.66, -4.42), (18.0, 10.0, -3.57)
+        pic = tuple(p.cosine_init[3:])
+        wrong = plain if p.cosine_centre == "visual" else centred
+        if pic == wrong:
+            raise ValueError(f"--cfg.prompt.cosine-centre {p.cosine_centre} with the picture cosine init {pic}, the "
+                             f"fit for the {'plain' if wrong == plain else 'centred'} map: pass "
+                             f"--cfg.prompt.cosine-init with picture entries for this map "
+                             f"({' '.join(map(str, centred if wrong == plain else plain))} is the other fit)")
+
 
 Command = (
     Annotated[DistillCmd, tyro.conf.subcommand(name="distill")]
@@ -543,7 +559,13 @@ def command_from_run_config(run_config: dict[str, Any]) -> tuple[Any, list[str]]
 # (``--opts.resume``, ``main``) keeps the value it trained with: its recorded value, or the old default when the
 # record predates the field. Flags typed on the command line still win (the argv replays them; harness.evaluate's own
 # flags are applied after). Add an entry with every default change of a field that runs already recorded.
-CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {}
+CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {
+    "search": {
+        # D3: the picture-cue cosine map centred by default, with the picture init fitted on it
+        "cfg.prompt.cosine_centre": "none",
+        "cfg.prompt.cosine_init": [17.9, 12.47, -2.65, 12.96, 7.66, -4.42],
+    },
+}
 
 
 def restore_changed_defaults(cmd: Any, task: str, then: dict[str, Any]) -> list[str]:
@@ -649,6 +671,8 @@ def main(argv: list[str] | None = None) -> dict:
     task, settings = cmd.build()
     if settings.resume and _restore_for_resume(cmd, argv[0], settings):
         task, settings = cmd.build()
+    if hasattr(cmd, "check"):
+        cmd.check()
     settings.run_config = run_config_of(cmd, argv)
     spec = resolve_spec(task, cmd.preset, *cmd.lr_wd(), getattr(cmd, "spec", None))
     log.info("task=%s preset=%s n_steps=%d eval_every=%d run_dir=%s",

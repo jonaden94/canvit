@@ -791,7 +791,7 @@ def test_cosine_map_starts_as_the_zero_shot_map_and_trains():
     and (w_h, w_p, b_p) the heads' when asked."""
     from canvit.core.policy.features import TASK_MAP
     cfg = _cfg(visual_share=0.5, cosine_map=True, cosine_init=(7.0, 3.0, -1.0, 5.0, 2.0, -0.5),
-               scene_optim_group="backbone",
+               scene_optim_group="backbone", cosine_centre="none",  # the plain map (centred: test below)
                eval_cosine_baseline=True)
     task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
     model, head = task.build_model(torch.device("cpu"))

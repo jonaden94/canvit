@@ -145,12 +145,16 @@ class PromptConfig:
     head + w_h * c; presence logit = head + w_p * max(c) + b_p (one (w_h, w_p, b_p) per prompt type); the policy reads c as one more input channel (its
     group gate starts at 0). The head's output conv and presence Linear start at zero, so step 0 = the training-free
     baseline's map. Keeps the scene head (trainable; ``scene_optim_group``). FiLM heads (unet / linear) only."""
-    cosine_init: tuple[float, float, float, float, float, float] = (17.9, 12.47, -2.65, 12.96, 7.66, -4.42)
+    cosine_init: tuple[float, float, float, float, float, float] = (17.9, 12.47, -2.65, 18.0, 10.0, -3.57)
     """(w_h, w_p, b_p) for text cues, then for picture cues, at init with ``cosine_map`` (one learned set per prompt
-    type: the two cue types give cosines on different scales, mean max(c) 0.23 text vs 0.56 picture). Defaults: the
-    temperature that fits the training heatmaps with the map alone, and the logistic fit of presence on max(c), per
-    type, measured on basic-v5 TRAINING trials with frozen exp38 step-442368 (row 15 record,
-    ``canvit_claude/canvit/search/zeroshot_improve/cosine_init_fit.json``)."""
+    type: the two cue types give cosines on different scales, mean max(c) 0.23 text vs 0.56 picture). Text: the
+    temperature that fits the training heatmaps with the map alone, and the logistic fit of presence on max(c),
+    measured on basic-v5 TRAINING trials with frozen exp38 step-442368 (row 15 record,
+    ``canvit_claude/canvit/search/zeroshot_improve/cosine_init_fit.json``). Picture: for the CENTRED map (the default
+    ``cosine_centre``; every final run, canvit a7d6aef): w_h 18 and w_p 10 from the row 17 sweep, b_p refitted with
+    w_p fixed (``canvit_claude/canvit/search/zeroshot_improve/picture_drop/README.md`` 'Picture cosine init sweep').
+    Default before 2026-12-11 (audit D3): picture (12.96, 7.66, -4.42), the fit on the plain map; with
+    ``cosine_centre none`` pass that (training refuses the mismatched pairs, ``SearchCmd.check``)."""
     policy_residual: tuple[float, float] | None = None
     """Residual policy (row 15 exp51b, Jonathan 2026-12-08): the policy's logits = its scorer's + w_pi * c (c = the
     cosine map above, on the current canvas), softmax, sample (training) / argmax (eval); no inhibition of return.
@@ -181,18 +185,21 @@ class PromptConfig:
     raw prompt vector (needs the pretraining scene head, kept for it). A checkpoint trained without it (a frozen
     backbone, e.g. exp48-frozen) gets it from ``--cfg.model-repo`` at evaluation, only if its CanViT weights equal
     that source's. Adds ``found_cos*``, ``presence_auc_cos`` / ``presence_auc`` and the rule ``greedy_cos``."""
-    cosine_centre: Literal["none", "visual", "all"] = "none"
+    cosine_centre: Literal["none", "visual", "all"] = "visual"
     """Row 17 (canvit_manager 2026-12-08; training with it: Jonathan 2026-12-09, exp51e). The cosine map (the
     training-free baseline's, ``eval_cosine_baseline``, and the model's own, ``cosine_map``, incl. the policy's
     channel) taken orthogonal to the mean DINOv3 patch direction m (the scene standardizer's mean over positions,
     normalised): cos(P s, P r), P = I - m m^T, for the rows of the chosen prompt types ('visual': picture cues only;
     'all': every row). Reason: average picture cues point along m (cos .73, pairwise .69 between COCO-Search18
-    categories; text .12), so the plain picture map mostly scores how typical a patch is. 'none' (default): the
-    plain cosine, bit-identical. With ``eval_cosine_baseline`` and 'visual': the "training-free baseline (average
-    picture cue, centred)". Applies in training too (the model's map, its heads' and policy's input); it is part of
-    the run's config, so a checkpoint trained with it is evaluated with it; on a checkpoint trained without it the
-    flag changes the map at evaluation only. With ``cosine_map`` in training, the picture entries of ``cosine_init``
-    should be fitted on the centred map (the centred cosines are on another scale)."""
+    categories; text .12), so the plain picture map mostly scores how typical a patch is. 'none': the
+    plain cosine. 'visual' is the default since 2026-12-11 (audit D3, Jonathan: the training-free baseline with
+    picture cues is defined centred, 2026-12-09); before it was 'none', and a run that recorded 'none' or predates
+    the field keeps 'none' when evaluated or resumed (``cli.CHANGED_DEFAULTS``). With ``eval_cosine_baseline`` and
+    'visual': the "training-free baseline (average picture cue, centred)". Applies in training too (the model's
+    map, its heads' and policy's input); it is part of the run's config, so a checkpoint trained with it is evaluated
+    with it; on a checkpoint trained without it the flag changes the map at evaluation only. With ``cosine_map`` in
+    training, the picture entries of ``cosine_init`` must fit the map (the centred cosines are on another scale):
+    training refuses a centred map with the plain map's default picture init and the reverse (``SearchCmd.check``)."""
     eval_single_visual_cue: bool = False
     """Evaluation only (needs visual prompts: a visual share > 0, or ``--cfg.visual-prompts``). Default (since
     2026-12-08, Jonathan): a visual row's prompt is its class's average picture cue (``release.PrototypePrompts``):
