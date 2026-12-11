@@ -7,6 +7,8 @@ since 2026-12-04 ``basic-v4/sampler.py`` (sha256 f8e76d15286596cbe90900ec614e45a
 release commit c895521), which adds ``isa.parquet`` to the blocking of implicit negatives (a no-op for releases
 without that file, i.e. basic-v1 to basic-v3) and ``min_rel_side`` (default 0 = off).
 ``basic-v5/sampler.py`` (2026-12-07) is the same file as basic-v4's (same sha256).
+``basic-v6/sampler.py`` (2026-12-11, sha256 5d2573df1ebef55df8eebdc6cb8edd8b38467271261eab04ead7fd5b875b356a,
+release commit 4cfb8b0) adds ``hard_absent_share`` (default 0 = basic-v5's behaviour, bit for bit).
 The releases' spec (README section 4) says: port it as it is. Changes, all marked ``# canvit:``:
 - each epoch row also carries ``image_idx`` (the row of ``images.parquet``, as the releases'
   ``reference/epoch_*.parquet`` do): present rows from ``examples.image_idx``, absent rows from
@@ -39,6 +41,12 @@ donor present trial wherever the prompt has negatives from that source (explicit
 implicit ones if the source is complete), else uniformly from all negatives as above. Absent pictures then follow the
 source mix of the class's present pictures, so the look of a source (e.g. V3Det web photos vs EntitySeg scenes) is no
 cue for present / absent.
+hard_absent_share (default 0 = off, everything as before; basic-v6 on, its meta.json sampler_defaults 0.9): releases
+with hard_negatives.parquet (basic-v6, hard_negatives.py) hold, per (prompt, source), a list of scene-fitting absent
+pictures. With source_match on, each absent trial of a (prompt, donor source) group that has a list comes from that list
+(uniform) with probability hard_absent_share, else as above. The hard draws use their own random stream, so share 0
+gives exactly the epochs of the code before this option.
+
 min_rel_side (default 0 = all): targets whose longer side is below this fraction of the picture's longer side are
 never drawn (column rel_side; from the release after basic-v3 on).
 
@@ -81,8 +89,9 @@ def fill(count, draws, r):
 
 class SearchSampler:
     def __init__(self, index_dir, K=300, r=2, absent=0.5, synonym_p=0.0, definition_p=0.0, template=None,
-                 definition_heldout=False, source_match=False, min_rel_side=0.0):
+                 definition_heldout=False, source_match=False, min_rel_side=0.0, hard_absent_share=0.0):
         self.K, self.r, self.absent = K, r, absent
+        self.hard_absent_share = hard_absent_share
         self.source_match, self.min_rel_side = source_match, min_rel_side
         self.synonym_p, self.definition_p, self.template = synonym_p, definition_p, template
         rd = lambda n, **kw: pd.read_parquet(f'{index_dir}/{n}.parquet', **kw)  # noqa: E731
@@ -128,6 +137,11 @@ class SearchSampler:
         self.synonyms = {x: list(v) for x, v in zip(pt['prompt'], pt['synonyms']) if len(v)}
         ok = pt['definition'].ne('') & (definition_heldout | ~pt['definition_mentions_heldout'])
         self.definition = dict(zip(pt.loc[ok, 'prompt'], pt.loc[ok, 'definition']))
+        self.hard = {}
+        if hard_absent_share > 0:
+            assert source_match, 'hard_absent_share needs source_match'
+            hn = rd('hard_negatives', columns=['prompt', 'source', 'image', 'image_idx'])  # canvit: image_idx carried
+            self.hard = {k: (g['image'].to_numpy(), g['image_idx'].to_numpy()) for k, g in hn.groupby(['prompt', 'source'])}
         self.vp = Path(f'{index_dir}/vp_candidates.parquet').exists()
         if self.vp:
             vc = rd('vp_candidates')
@@ -295,9 +309,22 @@ class SearchSampler:
                 parts.append(pd.DataFrame({'source': s, 'image': im, 'image_idx': ii, 'prompt': x,
                                            'text': g['text'].to_numpy()[:len(s)]}))
         else:
+            rng_h = np.random.default_rng([seed, e, 2])  # hard draws only (unused at share 0)
             for (x, src), g in donor.groupby(['prompt', 'source'], sort=True):
-                got = self.negatives_from(x, src, len(g), rng)
-                s, im, ii = got if got is not None else self.negatives(x, len(g), rng)  # canvit: image_idx carried
+                m, s_h, im_h, ii_h = len(g), [], [], []
+                if (x, src) in self.hard:
+                    lst, lst_idx = self.hard[(x, src)]
+                    k = int(rng_h.binomial(m, self.hard_absent_share))
+                    j = rng_h.integers(len(lst), size=k)
+                    s_h, im_h, ii_h = [src] * k, list(lst[j]), list(lst_idx[j])  # canvit: image_idx carried
+                    m -= k
+                if m:
+                    got = self.negatives_from(x, src, m, rng)
+                    s, im, ii = got if got is not None else self.negatives(x, m, rng)  # canvit: image_idx carried
+                else:
+                    s, im, ii = np.empty(0, object), np.empty(0, object), np.empty(0, 'int64')
+                s, im = np.concatenate([np.array(s_h, object), s]), np.concatenate([np.array(im_h, object), im])
+                ii = np.concatenate([np.array(ii_h, 'int64'), ii])
                 parts.append(pd.DataFrame({'source': s, 'image': im, 'image_idx': ii, 'prompt': x,
                                            'text': g['text'].to_numpy()[:len(s)]}))
         ab = pd.concat(parts, ignore_index=True).assign(present=False, example_id=-1)

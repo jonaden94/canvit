@@ -60,6 +60,9 @@
 #   (--cfg.presence-readout top_cos: Linear(h_top) + w_p c_top + b_p; top_nocos: Linear(h_top) only) and/or the
 #   presence reward (-presrew: --rl.presence-reward add --rl.presence-reward-form logit); run name = ARM-v5-sSEED;
 #   MAX_STEPS=40000; record canvit_claude/canvit/search/presence_zeroshot/)
+#   | exp52a (row 28, c3, Jonathan 2026-12-11 via canvit_manager: = cosmap-distill-nocond-centred (run 7) on the
+#   release basic-v6 = basic-v5 + scene-fitting hard negatives, sampler_defaults hard_absent_share 0.9 from its
+#   meta.json; run name exp52a-v6-sSEED; MAX_STEPS=40000; record canvit_claude/get_datasets/basic-v6/)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -73,6 +76,7 @@ RUN_NAME=exp51-$ARM-v5-s$SEED
 case $ARM in *-centred) RUN_NAME=exp51-$ARM-final-v5-s$SEED ;; esac
 case $ARM in class-cs18train) RUN_NAME=exp51-$ARM-s$SEED ;; esac
 case $ARM in exp52c-*) RUN_NAME=$ARM-v5-s$SEED ;; esac
+case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -84,6 +88,7 @@ NGPU=1
 TASK=search
 CKPT=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs/jon_exp38_multi_retina/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
 RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v5
+case $ARM in exp52a) RELEASE=${RELEASE%/basic-v5}/basic-v6 ;; esac  # the only arm on basic-v6
 [ -f "$CKPT" ] || { echo "REFUSING: $CKPT missing"; exit 1; }
 [ -f "$RELEASE/meta.json" ] || { echo "REFUSING: $RELEASE missing"; exit 1; }
 # exp48.sh COMMON + v5-vmix's ARM_ARGS, 1:1
@@ -133,6 +138,7 @@ case $ARM in
   exp52c-top-nocos) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_nocos" ;;
   exp52c-top-cos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_cos --rl.presence-reward add --rl.presence-reward-form logit" ;;
   exp52c-top-nocos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_nocos --rl.presence-reward add --rl.presence-reward-form logit" ;;
+  exp52a) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED" ;;
   exp52c-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --rl.presence-reward add --rl.presence-reward-form logit" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac

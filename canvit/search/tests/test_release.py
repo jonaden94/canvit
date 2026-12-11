@@ -33,11 +33,12 @@ from canvit.search.release import (
 RELEASE = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v1")
 # Releases whose reference epochs the slow parity test checks: basic-v1, basic-v2 (visual prompts), basic-v3-text and
 # basic-v3 (+ the V3Det negatives, source_match on), basic-v4 (+ isa.parquet in the sampler), basic-v5 (basic-v4 without
-# visual prompts from val pictures) once they exist, and any extra release dirs in
+# visual prompts from val pictures), basic-v6 (basic-v5 + hard negatives, hard_absent_share 0.9 in its sampler_defaults)
+# once they exist, and any extra release dirs in
 # $CANVIT_EXTRA_RELEASES (os.pathsep-separated; e.g. a partial release in progress).
 # Nothing is ever imported from a release folder (it must never be written to, not even a __pycache__).
 PARITY_RELEASES = [RELEASE, *(RELEASE.parent / n for n in ("basic-v2", "basic-v3-text", "basic-v3", "basic-v4",
-                                                              "basic-v5")),
+                                                              "basic-v5", "basic-v6")),
                    *(Path(p) for p in os.environ.get("CANVIT_EXTRA_RELEASES", "").split(os.pathsep) if p)]
 W, H = 320, 200  # stored picture size (before the fix)
 BOX = (0.25, 0.5, 0.125, 0.25)  # x, y, w, h as fractions of the FIXED picture: a white rectangle
@@ -243,6 +244,24 @@ def test_epochs_equal_the_reference(release):
                 assert np.array_equal(a.astype(np.float32), b, equal_nan=True), (e, c)
             else:
                 assert (a.astype(object) == b.astype(object)).all(), (e, c)
+
+
+@pytest.mark.slow
+def test_hard_absent_share_zero_is_the_old_sampler():
+    """hard_absent_share (basic-v6) defaults to 0, and 0 changes nothing: on basic-v5 with the option passed as 0 the
+    epochs equal basic-v5's reference epochs row for row (Jonathan 2026-12-11: nothing existing may change)."""
+    v5 = RELEASE.parent / "basic-v5"
+    if not (v5 / "meta.json").exists():
+        pytest.skip("basic-v5 not on disk")
+    from canvit.search.release import release_meta
+    from canvit.search.release_sampler import SearchSampler
+    d = release_meta(v5)["sampler_defaults"]
+    assert "hard_absent_share" not in d
+    s = SearchSampler(str(v5), **d, hard_absent_share=0.0)
+    for e in (0, 1):
+        ref = pd.read_parquet(v5 / "reference" / f"epoch_s0_e{e}.parquet")
+        got = s.epoch(e, seed=0)[list(ref.columns)]
+        pd.testing.assert_frame_equal(got.reset_index(drop=True), ref, check_dtype=False)
 
 
 @pytest.mark.slow
