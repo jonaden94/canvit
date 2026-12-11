@@ -435,7 +435,7 @@ def test_resumed_search_run_keeps_the_runs_best_checkpoint(fake_cs18, tmp_path, 
 
     def fake_eval(self, **kw):
         evals.append(kw["step"])
-        return {"found_t2_policy": scores[kw["step"]]}
+        return {"found_cell_mean_policy": scores[kw["step"]]}  # the best metric (audit D2)
     monkeypatch.setattr(SearchRunTask, "evaluate", fake_eval)
 
     def chunk(n):
@@ -486,7 +486,7 @@ def test_search_run_stops_at_max_steps_and_a_spare_array_task_does_nothing(fake_
 
     def fake_eval(self, **kw):
         evals.append(kw["step"])
-        return {"found_t2_policy": 0.1 * kw["step"]}
+        return {"found_cell_mean_policy": 0.1 * kw["step"]}  # the best metric (audit D2)
     monkeypatch.setattr(SearchRunTask, "evaluate", fake_eval)
 
     def chunk():

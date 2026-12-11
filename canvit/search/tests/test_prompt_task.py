@@ -46,6 +46,14 @@ class _FakeTeacher:
         return NormFeatures(patches=images.mean() + torch.randn(b, G * G, TEACHER_DIM), cls=torch.zeros(b, TEACHER_DIM))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_teacher(monkeypatch):
+    """Never the real DINOv3 teacher in these tests (its grid is not the tiny scene head's; HF cache): validation
+    computes scene_cos whenever the model keeps a scene head (audit L2). A test may patch it again."""
+    import canvit.core.teacher as teacher_mod
+    monkeypatch.setattr(teacher_mod, "load_teacher", lambda *a, **k: _FakeTeacher())
+
+
 class _TinyPromptTask(SearchRunTask):
     """Builds a random tiny model, feeds synthetic batches, fakes the text encoder."""
 
@@ -150,7 +158,7 @@ def test_val_keys_per_prompt_type_and_band(tmp_path):
 def test_lr_groups():
     from canvit.harness.loop import apply_requires_grad
     from canvit.harness.optim import build_optimizer_and_scheduler
-    for lrs, want in (({}, (1e-4, 1e-4, 1e-4)),
+    for lrs, want in (({}, (4e-4, 4e-4, 4e-4)),  # the prompt recipe's peak LR (audit D6; was 1e-4)
                       ({"backbone_lr": 1e-5, "head_lr": 3e-4, "policy_lr": 2e-4}, (1e-5, 3e-4, 2e-4))):
         task = _TinyPromptTask(_cfg(**lrs), rl=_rl())
         model, head = task.build_model(torch.device("cpu"))
@@ -165,9 +173,10 @@ def test_lr_groups():
         assert len(ids) == len(set(ids)), "a parameter in two groups"
         trainable = {id(q) for q in list(model.parameters()) + list(joint.scorer.parameters()) if q.requires_grad}
         assert trainable == set(ids), "a trainable parameter in no group"
-        prompt_ids = {id(q) for q in model.prompt.parameters()} | {id(q) for q in model.head_cond.parameters()}
-        assert prompt_ids <= {id(q) for q in groups["head"]}
-        assert {id(q) for q in model.canvit.parameters()} == {id(q) for q in groups["backbone"]}
+        # the prompt modules follow the trained backbone (audit D5; were in the head group), head_cond stays
+        prompt_ids = {id(q) for q in model.prompt.parameters()}
+        assert {id(q) for q in model.head_cond.parameters()} <= {id(q) for q in groups["head"]}
+        assert {id(q) for q in model.canvit.parameters()} | prompt_ids == {id(q) for q in groups["backbone"]}
         by_name = dict(zip(spec.trainable_modules(), opt.param_groups))
         got = tuple(by_name[m]["initial_lr"] for m in ("backbone", "head", "policy"))
         assert got == pytest.approx(want)
@@ -228,7 +237,7 @@ def test_coco_zero_shot_test_with_prompts(fake_cs18, fake_vp_release):  # noqa: 
 
 def test_prompt_tokens_train():
     """Prompt tokens without AdaLN through the real task: trains, the encoder (incl. the cell embeddings) is in the
-    head group and moves."""
+    backbone group (it trains; audit D5, was the head group) and moves."""
     task = _TinyPromptTask(_cfg(visual_share=0.5, adaln=False, tokens="2x2"), rl=_rl(reward="fractional"))
     last = _run(task)
     assert torch.isfinite(torch.tensor(last["total_loss"]))
@@ -238,7 +247,7 @@ def test_prompt_tokens_train():
     joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
                               generator=torch.Generator().manual_seed(0))
     groups = task.trainable_param_groups(model=model, head=head, joint=joint, spec=task.default_spec())
-    assert {id(q) for q in model.prompt.encoder.parameters()} <= {id(q) for q in groups["head"]}
+    assert {id(q) for q in model.prompt.encoder.parameters()} <= {id(q) for q in groups["backbone"]}
 
 
 def _frozen(spec):
