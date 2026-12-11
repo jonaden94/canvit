@@ -525,13 +525,52 @@ def command_from_run_config(run_config: dict[str, Any]) -> tuple[Any, list[str]]
     """The training command a checkpoint was written by, rebuilt from its saved run config.
 
     Returns it with the fields that now resolve differently than recorded (a default changed
-    since the run): the argv replays exactly what was typed, so only defaults can drift."""
+    since the run): the argv replays exactly what was typed, so only defaults can drift. A field
+    whose default was changed on purpose (``CHANGED_DEFAULTS``) is set back to the run's value
+    first, so it never drifts."""
     argv = _legacy_argv(list(run_config["argv"]))
     cmd = tyro.cli(Command, args=argv)
     then = _flatten_dict(run_config.get("resolved") or {})
+    restore_changed_defaults(cmd, argv[0], then)
     now = _flatten_dict(run_config_of(cmd, argv)["resolved"])
     drift = sorted(k for k in then.keys() | now.keys() if then.get(k) != now.get(k))
     return cmd, drift
+
+
+# Defaults changed on purpose after runs had trained with the old value (audit 2026-12-11, approved by the owner;
+# canvit_claude/canvit/search/audit_2026-12-11/README.md): task -> {resolved key: the OLD default}. A run rebuilt from
+# its record (``harness.evaluate --opts.ckpt``, ``command_from_run_config``) or resumed with newer code
+# (``--opts.resume``, ``main``) keeps the value it trained with: its recorded value, or the old default when the
+# record predates the field. Flags typed on the command line still win (the argv replays them; harness.evaluate's own
+# flags are applied after). Add an entry with every default change of a field that runs already recorded.
+CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {}
+
+
+def restore_changed_defaults(cmd: Any, task: str, then: dict[str, Any]) -> list[str]:
+    """Set each ``CHANGED_DEFAULTS[task]`` field of ``cmd`` that resolves differently from the run's flat record
+    ``then`` back to the recorded value (the old default if not recorded). Returns the keys it changed."""
+    changed = []
+    for key, old in CHANGED_DEFAULTS.get(task, {}).items():
+        *path, name = key.split(".")
+        obj = cmd
+        for part in path:
+            obj = getattr(obj, part)
+        now = getattr(obj, name)
+        value = then.get(key, old)
+        if _jsonable(now) == value:
+            continue
+        if isinstance(value, list):
+            value = tuple(value)
+        elif isinstance(now, Path) and isinstance(value, str):
+            value = Path(value)
+        setattr(obj, name, value)
+        changed.append(key)
+    return changed
+
+
+def _jsonable(v: Any) -> Any:
+    import json
+    return json.loads(json.dumps(v, default=str))
 
 
 # Flags whose type changed after runs recorded them, and what they meant then. Search's ``aug.color_jitter`` became
@@ -554,6 +593,34 @@ def _legacy_argv(argv: list[str]) -> list[str]:
         else:
             out.append(a)
     return out
+
+
+def _restore_for_resume(cmd: Any, task: str, settings: RunSettings) -> list[str]:
+    """``restore_changed_defaults`` for a run that resumes its own latest checkpoint, from that checkpoint's run
+    config (a checkpoint without one predates every changed default: the old defaults)."""
+    if task not in CHANGED_DEFAULTS:
+        return []
+    import torch
+
+    from canvit.harness.infra.checkpoint import find_latest
+
+    ckpt_dir = settings.ckpt_dir or (settings.run_dir / "checkpoints" if settings.run_dir is not None else None)
+    latest = find_latest(Path(ckpt_dir)) if ckpt_dir is not None else None
+    if latest is None:
+        return []
+    meta = torch.load(latest, map_location="cpu", weights_only=False, mmap=True).get("metadata") or {}
+    then = _flatten_dict((meta.get("run_config") or {}).get("resolved") or {})
+    changed = restore_changed_defaults(cmd, task, then)
+    if changed:
+        log.warning("resume of %s: defaults changed since it trained; keeping the run's own values of %s",
+                    latest, ", ".join(f"{k}={_jsonable(_get(cmd, k))}" for k in changed))
+    return changed
+
+
+def _get(obj: Any, key: str) -> Any:
+    for part in key.split("."):
+        obj = getattr(obj, part)
+    return obj
 
 
 def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -580,6 +647,8 @@ def main(argv: list[str] | None = None) -> dict:
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd: Any = tyro.cli(Command, args=argv)
     task, settings = cmd.build()
+    if settings.resume and _restore_for_resume(cmd, argv[0], settings):
+        task, settings = cmd.build()
     settings.run_config = run_config_of(cmd, argv)
     spec = resolve_spec(task, cmd.preset, *cmd.lr_wd(), getattr(cmd, "spec", None))
     log.info("task=%s preset=%s n_steps=%d eval_every=%d run_dir=%s",
@@ -587,5 +656,5 @@ def main(argv: list[str] | None = None) -> dict:
     return run(task=task, spec=spec, settings=settings)
 
 
-__all__ = ["Ade20kCmd", "DistillCmd", "HarnessOpts", "In1kCmd", "SearchCmd", "command_from_run_config",
-           "main", "resolve_spec", "run_config_of"]
+__all__ = ["CHANGED_DEFAULTS", "Ade20kCmd", "DistillCmd", "HarnessOpts", "In1kCmd", "SearchCmd",
+           "command_from_run_config", "main", "resolve_spec", "restore_changed_defaults", "run_config_of"]

@@ -298,3 +298,53 @@ def test_the_cli_hands_the_run_its_full_config(monkeypatch):
     assert rc["resolved"]["cfg"]["retina"] == "r0" and rc["resolved"]["rl"]["width"] == 16
     cmd, drift = cli.command_from_run_config(rc)
     assert drift == [] and cmd.cfg.model_repo == "x.pt"
+
+
+def _search_argv(tmp_path, *extra):
+    return ["search", "--cfg.run-group", "g", "--cfg.logs-dir", str(tmp_path), "--cfg.run-name", "r",
+            "--cfg.model-repo", "x.pt", "--cfg.retina", "r0", *extra]
+
+
+def test_a_changed_default_replays_as_the_run_trained(monkeypatch, tmp_path):
+    """A default changed on purpose (``CHANGED_DEFAULTS``) keeps an old run at its own value on replay: the recorded
+    one, or the old default when the record predates the field; a typed flag still wins."""
+    import canvit.harness.cli as cli
+
+    monkeypatch.setitem(cli.CHANGED_DEFAULTS, "search",
+                        {"cfg.peak_lr": 5e-5, "cfg.prompt.cosine_init": [1, 2, 3, 4, 5, 6]})
+    argv = _search_argv(tmp_path)
+    rc = cli.run_config_of(cli.tyro.cli(cli.Command, args=argv), argv)
+    del rc["resolved"]["cfg"]["peak_lr"]  # recorded before the field existed
+    rc["resolved"]["cfg"]["prompt"]["cosine_init"] = [6, 5, 4, 3, 2, 1]  # recorded value
+    cmd, drift = cli.command_from_run_config(rc)
+    assert cmd.cfg.peak_lr == 5e-5 and cmd.cfg.prompt.cosine_init == (6, 5, 4, 3, 2, 1)
+    assert drift == ["cfg.peak_lr"]  # only "the record lacks it", never a value change
+    typed = _search_argv(tmp_path, "--cfg.peak-lr", "3e-4")
+    rc = cli.run_config_of(cli.tyro.cli(cli.Command, args=typed), typed)
+    cmd, _ = cli.command_from_run_config(rc)
+    assert cmd.cfg.peak_lr == 3e-4
+
+
+def test_a_resume_keeps_the_runs_own_value_of_a_changed_default(monkeypatch, tmp_path):
+    import torch
+
+    import canvit.harness.cli as cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "run", lambda *, task, spec, settings: seen.setdefault("s", settings))
+    argv = _search_argv(tmp_path, "--opts.resume", "True")
+    rc = cli.run_config_of(cli.tyro.cli(cli.Command, args=argv), argv)
+    rc["resolved"]["cfg"]["peak_lr"] = 7e-5
+    ckpt = tmp_path / "g" / "r" / "checkpoints"
+    ckpt.mkdir(parents=True)
+    torch.save({"metadata": {"run_config": rc}}, ckpt / "step-10.pt")
+    monkeypatch.setitem(cli.CHANGED_DEFAULTS, "search", {"cfg.peak_lr": 5e-5})
+    cli.main(argv)
+    assert seen["s"].run_config["resolved"]["cfg"]["peak_lr"] == 7e-5
+    torch.save({"metadata": {}}, ckpt / "step-20.pt")  # a checkpoint from before run configs: the old default
+    seen.clear()
+    cli.main(argv)
+    assert seen["s"].run_config["resolved"]["cfg"]["peak_lr"] == 5e-5
+    seen.clear()
+    cli.main(_search_argv(tmp_path / "fresh", "--opts.resume", "True"))  # nothing to resume: today's default
+    assert seen["s"].run_config["resolved"]["cfg"]["peak_lr"] == 1e-4
