@@ -479,6 +479,10 @@ class SearchCmd:
     """The search policy defaults (`search_policy_config`), NOT the generic JointPolicyConfig ones."""
     opts: HarnessOpts = field(default_factory=HarnessOpts)
 
+    def __post_init__(self) -> None:
+        from canvit.search.config import resolve_search_rl
+        self.rl = resolve_search_rl(self.rl, prompt=self.cfg.prompt.cue == "prompt")  # the record holds the values
+
     def build(self) -> tuple[Any, RunSettings]:
         from canvit.search.task import SearchRunTask
 
@@ -567,6 +571,9 @@ CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {
         # D5: the prompt modules and the kept scene head follow the backbone's optimizer group when it trains
         "cfg.prompt.optim_group": "head",
         "cfg.prompt.scene_optim_group": "head",
+        # D6: prompt-cued search's optimisation and reward defaults = its recipe (class-cued unchanged)
+        "cfg.peak_lr": 1e-4, "cfg.weight_decay": 0.01, "cfg.warmup_steps": 500, "cfg.lr_schedule": "cosine",
+        "rl.reward": "terminal", "rl.reward_center": "batch_mean", "rl.reward_scale": "batch_std",
     },
 }
 

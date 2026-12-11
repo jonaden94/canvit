@@ -63,3 +63,28 @@ def test_d5_the_prompt_modules_follow_the_backbone_and_old_runs_keep_head():
     cmd, drift = cli.command_from_run_config(rc)
     assert cmd.cfg.prompt.optim_group == "head" and cmd.cfg.prompt.scene_optim_group == "head"
     assert drift == ["cfg.prompt.scene_optim_group"]
+
+
+def test_d6_prompt_defaults_are_the_recipe_and_class_keeps_haozes():
+    p = tyro.cli(cli.Command, args=PROMPT)
+    c = tyro.cli(cli.Command, args=["search", "--cfg.run-group", "g", "--cfg.model-repo", "x.pt"])
+    assert (p.cfg.peak_lr, p.cfg.weight_decay, p.cfg.warmup_steps, p.cfg.lr_schedule) == (4e-4, 1e-4, 0, "constant")
+    assert (c.cfg.peak_lr, c.cfg.weight_decay, c.cfg.warmup_steps, c.cfg.lr_schedule) == (1e-4, 0.01, 500, "cosine")
+    assert (p.rl.reward, p.rl.reward_center, p.rl.reward_scale) == ("fractional", "running_mean", "running_std")
+    assert (c.rl.reward, c.rl.reward_center, c.rl.reward_scale) == ("terminal", "batch_mean", "batch_std")
+    typed = tyro.cli(cli.Command, args=PROMPT + ["--cfg.peak-lr", "1e-3", "--rl.reward", "difference"])
+    assert typed.cfg.peak_lr == 1e-3 and typed.rl.reward == "difference"
+    # a prompt-cued run that relied on the old defaults keeps them
+    rc = _record(PROMPT, cfg__peak_lr=1e-4, cfg__weight_decay=0.01, cfg__warmup_steps=500, cfg__lr_schedule="cosine",
+                 rl__reward="terminal", rl__reward_center="batch_mean", rl__reward_scale="batch_std")
+    cmd, drift = cli.command_from_run_config(rc)
+    assert drift == []
+    assert (cmd.cfg.peak_lr, cmd.cfg.warmup_steps, cmd.rl.reward, cmd.rl.reward_scale) == (1e-4, 500, "terminal",
+                                                                                          "batch_std")
+
+
+def test_d6_the_task_resolves_the_reward_without_the_cli():
+    from canvit.search.config import PromptConfig, SearchConfig
+    from canvit.search.task import SearchRunTask
+    assert SearchRunTask(SearchConfig()).rl.reward == "terminal"
+    assert SearchRunTask(SearchConfig(dataset="release", prompt=PromptConfig(cue="prompt"))).rl.reward == "fractional"

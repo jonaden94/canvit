@@ -27,7 +27,7 @@ from canvit.harness.rollout.episode import consumes_full_image
 from canvit.harness.rollout.selector import RandomSelector
 from canvit.harness.rollout.viewpoint import ViewpointType
 
-from .config import SearchConfig, search_policy_config
+from .config import SearchConfig, resolve_search_rl, search_policy_config
 from .loss import (
     argmax_centres,
     box_centres,
@@ -198,7 +198,8 @@ class SearchRunTask:
 
     def __init__(self, cfg: SearchConfig, *, rl=None):
         self.cfg = cfg
-        self.rl = rl if rl is not None else search_policy_config()
+        self.rl = resolve_search_rl(rl if rl is not None else search_policy_config(),
+                                    prompt=cfg.prompt.cue == "prompt")  # reward 'default' by cue (audit D6)
         self._joint = None
         self._bound: BoundSearchTask | None = None
         self.classes: list[str] | None = None

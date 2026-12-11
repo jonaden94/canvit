@@ -353,14 +353,18 @@ class SearchConfig:
     batch_size: int = 16
     eval_batch_size: int = 32
     num_workers: int = 4
-    peak_lr: float = 1e-4
-    """Task head (Haoze: AdamW lr 1e-4)."""
-    weight_decay: float = 0.01
-    """Task head (Haoze's search config: 0.01; his 0.05 is the COCO-pretraining config's)."""
-    warmup_steps: int = 500
-    lr_schedule: Literal["cosine", "constant"] = "cosine"
+    peak_lr: float | None = None
+    """Task head (Haoze: AdamW lr 1e-4). None = by cue (audit D6, 2026-12-11; ``PROMPT_RECIPE``): class 1e-4 (Haoze),
+    prompt 4e-4 (the recipe every prompt-cued run since exp43 passes; before 2026-12-11 the default was 1e-4 for
+    both, and runs recorded before keep theirs, ``cli.CHANGED_DEFAULTS``)."""
+    weight_decay: float | None = None
+    """Task head (Haoze's search config: 0.01; his 0.05 is the COCO-pretraining config's). None = by cue: class 0.01,
+    prompt 1e-4 (audit D6)."""
+    warmup_steps: int | None = None
+    """None = by cue: class 500, prompt 0 (audit D6)."""
+    lr_schedule: Literal["cosine", "constant"] | None = None
     """Task head LR after the warmup: ``cosine`` (Haoze) decays to 0 at ``max_steps``;
-    ``constant`` holds ``peak_lr`` (the policy's schedule)."""
+    ``constant`` holds ``peak_lr`` (the policy's schedule). None = by cue: class cosine, prompt constant (audit D6)."""
     max_steps: int = 20000
     grad_clip: float = 1.0
 
@@ -390,6 +394,9 @@ class SearchConfig:
 
     def __post_init__(self) -> None:
         prompt = self.prompt.cue == "prompt"
+        for name, value in (PROMPT_RECIPE if prompt else CLASS_RECIPE).items():
+            if getattr(self, name) is None:
+                setattr(self, name, value)
         if self.head_width is None:
             self.head_width = 256 if self.head == "xattn" else 64
         if self.n_timesteps is None:
@@ -416,6 +423,25 @@ class SearchConfig:
                              "(--cfg.prompt.cue prompt with --cfg.prompt.visual-share > 0, or --cfg.visual-prompts)")
 
 
+# The optimisation defaults per cue (audit D6, Jonathan 2026-12-11: prompt-cued defaults = the recipe every
+# prompt-cued run passes, launcher slurm/runs/exp51_cosine_map/exp51.sh; class-cued keeps Haoze's). Not changed by
+# D6 although the recipe passes other values: the policy's weight decay / warmup / entropy target, head and policy
+# sizes, supervise, batch size (left to the launcher).
+CLASS_RECIPE = {"peak_lr": 1e-4, "weight_decay": 0.01, "warmup_steps": 500, "lr_schedule": "cosine"}
+PROMPT_RECIPE = {"peak_lr": 4e-4, "weight_decay": 1e-4, "warmup_steps": 0, "lr_schedule": "constant"}
+CLASS_REWARD = {"reward": "terminal", "reward_center": "batch_mean", "reward_scale": "batch_std"}
+PROMPT_REWARD = {"reward": "fractional", "reward_center": "running_mean", "reward_scale": "running_std"}
+
+
+def resolve_search_rl(rl: JointPolicyConfig, *, prompt: bool) -> JointPolicyConfig:
+    """The search policy's reward fields left at 'default' (``search_policy_config``), resolved by cue (audit D6):
+    class-cued Haoze's terminal reward with FoAViS's per-step batch standardisation, prompt-cued exp43's fractional
+    reward with running standardisation. 'default' therefore means this in search, not the generic per-objective
+    default (``harness.policy.rl.resolve_reward``)."""
+    table = PROMPT_REWARD if prompt else CLASS_REWARD
+    return replace(rl, **{k: v for k, v in table.items() if getattr(rl, k) == "default"})
+
+
 # FoAViS's entropy target was 3.5 nats on a 64x64 policy grid. The same spatial spread on
 # the 32x32 grid is 3.5 - ln(4096/1024) = 3.5 - ln 4 ~ 2.11 nats (e^H ~ 8.3 effective cells,
 # ~0.8 % of the image, as in FoAViS).
@@ -424,7 +450,8 @@ SEARCH_ENTROPY_TARGET = 3.5 - math.log(4.0)
 
 def search_policy_config() -> JointPolicyConfig:
     """The search task's policy defaults (design doc §5): PG on the plain canvas, a 32x32
-    fixation grid, Haoze's terminal reward with FoAViS's per-step batch standardisation and
+    fixation grid, the reward by cue (``resolve_search_rl``: class-cued Haoze's terminal reward with FoAViS's
+    per-step batch standardisation, prompt-cued exp43's fractional one with running standardisation) and
     no learned baseline, FoAViS's entropy target and dual step adapted to 32x32, and a
     scorer as small as the task head (64 wide, 2 blocks per stage)."""
     return JointPolicyConfig(
@@ -434,9 +461,9 @@ def search_policy_config() -> JointPolicyConfig:
         centers_per_axis=32,
         width=64,
         block_layers=2,
-        reward="terminal",
-        reward_center="batch_mean",
-        reward_scale="batch_std",
+        reward="default",  # by cue: resolve_search_rl (audit D6; was terminal / batch_mean / batch_std for both)
+        reward_center="default",
+        reward_scale="default",
         entropy_target=SEARCH_ENTROPY_TARGET,
         alpha_lr=0.01,
         entropy_alpha_init=1e-3,
