@@ -77,6 +77,11 @@ case $ARM in *-centred) RUN_NAME=exp51-$ARM-final-v5-s$SEED ;; esac
 case $ARM in class-cs18train) RUN_NAME=exp51-$ARM-s$SEED ;; esac
 case $ARM in exp52c-*) RUN_NAME=$ARM-v5-s$SEED ;; esac
 case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
+# exp52a-<twin arm> (row 28, Jonathan 2026-12-11 ~19:2x via canvit_manager): the twin arm's recipe 1:1 on basic-v6
+# (release_dir is the only config change; the hard share comes from basic-v6's meta.json). Twins: cosmap-distill-centred
+# (run 6), cosmap-distill-nocond-frozen-centred (run 8), exp52c-top-cos (exp52c A0). Run name exp52a-<twin>-v6-sSEED.
+V6=""
+case $ARM in exp52a-*) V6=1; RUN_NAME=$ARM-v6-s$SEED; ARM=${ARM#exp52a-} ;; esac
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -88,7 +93,8 @@ NGPU=1
 TASK=search
 CKPT=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs/jon_exp38_multi_retina/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
 RELEASE=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v5
-case $ARM in exp52a) RELEASE=${RELEASE%/basic-v5}/basic-v6 ;; esac  # the only arm on basic-v6
+case $ARM in exp52a) RELEASE=${RELEASE%/basic-v5}/basic-v6 ;; esac
+[ -n "$V6" ] && RELEASE=${RELEASE%/basic-v5}/basic-v6  # exp52a-<twin>
 [ -f "$CKPT" ] || { echo "REFUSING: $CKPT missing"; exit 1; }
 [ -f "$RELEASE/meta.json" ] || { echo "REFUSING: $RELEASE missing"; exit 1; }
 # exp48.sh COMMON + v5-vmix's ARM_ARGS, 1:1
