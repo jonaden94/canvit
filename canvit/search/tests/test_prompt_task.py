@@ -204,6 +204,27 @@ def test_distill_on_calls_the_teacher_once_per_batch(monkeypatch):
     assert _FakeTeacher.calls == 2 + 2 * (4 + 2)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="autocast rule only differs on CUDA")
+@pytest.mark.parametrize("amp", [True, False])
+def test_teacher_dtype_follows_amp(amp):
+    """Audit D9: the teacher runs under bf16 autocast only with AMP on; with --cfg.no-amp it runs in fp32."""
+    import dataclasses
+    seen = []
+
+    class Rec:
+        def forward_norm_features(self, images):
+            seen.append(torch.is_autocast_enabled("cuda"))
+            return _FakeTeacher().forward_norm_features(images.cpu())
+
+    task = _TinyPromptTask(dataclasses.replace(_cfg(distill_weight=0.1), amp=amp), rl=_rl(reward="fractional"))
+    task._teacher = Rec()
+
+    class M:
+        scene = {"std": staticmethod(lambda x: x)}
+    task._teacher_scene(torch.zeros(2, 3, S, S, device="cuda"), M())
+    assert seen == [amp]
+
+
 def test_refusals():
     with pytest.raises(ValueError, match="at least one"):
         task = SearchRunTask(_cfg(adaln=False, tokens="none", condition_heads=False), rl=_rl())

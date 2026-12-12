@@ -747,7 +747,9 @@ class SearchRunTask:
         if self._teacher is None:
             from canvit.core.teacher import load_teacher
             self._teacher = load_teacher("facebook/dinov3-vitb16-pretrain-lvd1689m", images.device)
-        amp = (torch.autocast("cuda", dtype=torch.bfloat16) if images.device.type == "cuda" else nullcontext())
+        # bf16 under AMP as before; fp32 with --cfg.no-amp (audit D9: an fp32 eval's targets were part bf16)
+        amp = (torch.autocast("cuda", dtype=torch.bfloat16) if images.device.type == "cuda" and self.cfg.amp
+               else nullcontext())
         with amp:
             raw = self._teacher.forward_norm_features(images).patches.float()
         return model.scene["std"](raw)
