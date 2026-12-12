@@ -59,6 +59,8 @@ class ValAccumulator:
     cls_cos_raw: list[float] = field(default_factory=list)
     cls_cos_norm: list[float] = field(default_factory=list)
     in1k_accs: list[float] = field(default_factory=list)
+    exits: dict[str, float] = field(default_factory=dict)
+    """``log_exits``: the LAST glimpse's scores read after each earlier canvas write."""
     pca_predictions: list[TimestepPredictions] = field(default_factory=list)
     viz_samples: list[VizSampleData] = field(default_factory=list)
     initial_scene: np.ndarray | None = None
@@ -194,6 +196,7 @@ def validate(
     probe: DINOv3LinearClassificationHead | None = None,
     log_curves: bool = False,
     log_pca: bool = False,
+    log_exits: bool = False,
     teacher: DINOv3Teacher | None = None,
     log_spatial_stats: bool = False,
     teacher_name: str | None = None,
@@ -205,6 +208,9 @@ def validate(
     computes per-timestep streaming metrics per chunk, and aggregates them weighted
     by chunk size — so the reported metrics are over all N samples and identical
     regardless of the chunk (batch) size. PCA/viz uses sample 0 of the first chunk.
+
+    ``log_exits`` adds ``<metric>_exit04`` etc.: the same pass, with the last glimpse read
+    after its 4th, 8th, ... block (each canvas write) instead of after its last.
     """
     assert not log_pca or teacher is not None
 
@@ -305,6 +311,22 @@ def validate(
                             )
                         )
 
+            if log_exits:
+                assert out.intermediate is not None  # type: ignore[attr-defined]
+                acc.exits = {}  # keep the last glimpse only
+                for p in out.intermediate:  # type: ignore[attr-defined]
+                    raw = scene_normalizer.destandardize(p.scene_pred)
+                    acc.exits[f"scene_cos_raw_exit{p.step:02d}"] = F.cosine_similarity(
+                        raw, raw_feats.patches, dim=-1).mean().item()
+                    if has_cls:
+                        raw = cls_normalizer.destandardize(p.cls_pred.unsqueeze(1)).squeeze(1)
+                        acc.exits[f"cls_cos_raw_exit{p.step:02d}"] = F.cosine_similarity(
+                            raw, raw_feats.cls, dim=-1).mean().item()
+                        if has_probe:
+                            assert probe is not None and labels is not None
+                            acc.exits[f"in1k_tts_top1_exit{p.step:02d}"] = compute_in1k_top1(
+                                probe(raw), labels)
+
             if want_viz:
                 acc.viz_samples.append(
                     extract_sample0_viz(out, images, vp, predicted_scene, model, glimpse_size_px)
@@ -318,6 +340,7 @@ def validate(
             canvas_grid_size=canvas_grid_size,
             init_fn=init_fn,
             step_fn=step_fn,
+            forward_kwargs={"collect_intermediate": True} if log_exits else None,
         )
         return acc, B, teacher_acc, target_sample0, viewpoints, gt_idx, gt_name
 
@@ -381,6 +404,9 @@ def validate(
             if have_in1k:
                 for t, ia in enumerate(in1k_accs):
                     series[f"in1k_tts_top1_t{t}"] = ia
+            n_total = sum(b for _, b in chunk_accs)
+            for k in chunk_accs[0][0].exits:
+                series[k] = sum(a.exits[k] * b for a, b in chunk_accs) / n_total
 
             # Combined 5-subplot graphs figure saved to disk at log_curves cadence.
             # Replaces the per-curve wandb log_curve calls (scene_cos_*, cls_cos_*,

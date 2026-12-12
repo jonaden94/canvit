@@ -80,6 +80,78 @@ def test_distill_finetune_trains_backbone():
     assert _has_grad(model.backbone)
 
 
+def _vdepth_model() -> CanViTForPretraining:
+    from canvit.core import create_backbone
+    from canvit.core.backbone import RecurrenceConfig
+    torch.manual_seed(0)
+    rec = RecurrenceConfig(enabled=True, depth=16, depth_min=4)
+    return CanViTForPretraining(
+        backbone=create_backbone("vits16", recurrence=rec),
+        cfg=CanViTForPretrainingConfig(teacher_dim=_D, recurrence=rec),
+        glimpse_size_px=128, backbone_name="vits16", canvas_patch_grid_sizes=[_G],
+    ).to(_DEV)
+
+
+def _glimpse(model, **kw):
+    from canvit.core import Viewpoint
+    img = torch.randn(_B, 3, _IMG, _IMG, generator=torch.Generator().manual_seed(1))
+    return model(image=img, state=model.init_state(batch_size=_B, canvas_grid_size=_G),
+                 viewpoint=Viewpoint.full_scene(batch_size=_B, device=img.device), **kw)
+
+
+def test_intermediate_predictions_are_the_shorter_models_output():
+    """Without time gates, reading a 16-step pass after block 4/8/12 IS running 4/8/12 steps."""
+    model = _vdepth_model().eval()
+    with torch.inference_mode():
+        out = _glimpse(model, collect_intermediate=True)
+        plain = _glimpse(model)
+        assert plain.intermediate is None and torch.equal(plain.scene_pred, out.scene_pred)
+        assert [p.step for p in out.intermediate] == [4, 8, 12]
+        for p in out.intermediate:
+            with model.backbone.at_depth(p.step):
+                short = _glimpse(model, collect_intermediate=True)
+            assert torch.equal(p.scene_pred, short.scene_pred)
+            assert torch.equal(p.cls_pred, short.cls_pred)
+    assert len(short.intermediate) == 2  # 12 steps: writes at 4, 8 and the final one
+
+
+def test_step_loss_gamma_is_a_weighted_mean_over_the_writes():
+    import dataclasses
+    model = _vdepth_model().eval()
+    off = DistillTask(
+        scene_target=torch.randn(_B, _G * _G, _D), cls_target=torch.randn(_B, _D),
+        enable_scene_patches_loss=True, enable_scene_cls_loss=True,
+    )
+    on = dataclasses.replace(off, step_loss_gamma=0.5)
+    with torch.inference_mode():
+        out = _glimpse(model, collect_intermediate=True)
+        parts = [off.step_loss(p).combined for p in out.intermediate] + [off.step_loss(out).combined]
+        got = on.step_loss(out)
+        torch.testing.assert_close(
+            got.combined, (parts[0] / 8 + parts[1] / 4 + parts[2] / 2 + parts[3]) / 1.875)
+        # the logged sub-losses stay those of the last block
+        torch.testing.assert_close(got.scene_patches_loss + got.scene_cls_loss, parts[3])
+        with model.backbone.at_depth(4):  # a single write: nothing to add
+            one = _glimpse(model, collect_intermediate=True)
+        assert torch.equal(on.step_loss(one).combined, off.step_loss(one).combined)
+
+
+def test_distill_rollout_with_step_losses():
+    torch.manual_seed(1)
+    model = _vdepth_model()
+    task = BoundDistillTask(DistillTask(
+        scene_target=torch.randn(_B, _G * _G, _D), cls_target=torch.randn(_B, _D),
+        enable_scene_patches_loss=True, enable_scene_cls_loss=True, step_loss_gamma=0.8,
+    ))
+    r = run_rollout(
+        model=model, images=torch.randn(_B, 3, _IMG, _IMG), task=task, selector=_selector(),
+        bptt=BpttSpec(mode="full", horizon=2), branches=[ViewpointType.FULL],
+        canvas_grid_size=_G, amp_ctx=torch.enable_grad(),
+    )
+    assert torch.isfinite(r.total_loss) and _has_grad(model.backbone)
+    assert all(_has_grad(w) for w in model.canvas_write)
+
+
 # --------------------------------------------------------------------------- #
 # ADE20K (probe: frozen backbone / trains head ; finetune: trains backbone).
 # --------------------------------------------------------------------------- #

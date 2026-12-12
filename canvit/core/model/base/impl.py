@@ -3,7 +3,7 @@
 import logging
 import math
 from dataclasses import dataclass
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 import torch
 import torch.nn.functional as F
@@ -80,6 +80,8 @@ class CanViTOutput:
     local_patches: Tensor  # [B, H*W, local_dim]
     vpe: Tensor | None  # [B, local_dim]
     write_snapshots: list[Tensor] | None = None  # opt-in: canvas after each write_after block
+    write_cls_snapshots: list[Tensor] | None = None  # same opt-in: the CLS [B, 1, D] at those blocks
+    write_steps: tuple[int, ...] = ()  # same opt-in: blocks run by then (1-based; last = the depth)
 
 
 def compute_rw_positions(
@@ -395,6 +397,7 @@ class CanViT(nn.Module):
         read_idx = 0
         write_idx = 0
         write_snapshots: list[Tensor] = []
+        write_cls_snapshots: list[Tensor] = []
 
         # reViT depth gates [n_blocks, E] (image-independent, tiny); None unless the
         # backbone has an expert bank. run_block(t) == blocks[t](...) without recurrence.
@@ -430,6 +433,9 @@ class CanViT(nn.Module):
                 write_idx += 1
                 if collect_write_snapshots:  # opt-in, default off: zero cost/behavior change otherwise
                     write_snapshots.append(canvas)
+                    write_cls_snapshots.append(LocalTokens.unpack(
+                        local, has_vpe=has_vpe, n_registers=n_regs, n_patches=n_patches,
+                    ).recurrent_cls)
 
         # Consolidate the memory between glimpses: self-attention over the canvas
         # tokens (registers + spatial) after this glimpse's writes, so the next
@@ -455,6 +461,8 @@ class CanViT(nn.Module):
             # the LAST entry is the canvas right after its last write, not byte-identical
             # to `new_state.canvas` when `canvas_self_attn` is non-empty.
             write_snapshots=write_snapshots if collect_write_snapshots else None,
+            write_cls_snapshots=write_cls_snapshots if collect_write_snapshots else None,
+            write_steps=tuple(b + 1 for b in write_after) if collect_write_snapshots else (),
         )
 
     def forward_reduce(
@@ -466,6 +474,7 @@ class CanViT(nn.Module):
         init_fn: Callable[[RecurrentState], T],
         step_fn: Callable[[T, CanViTOutput, Viewpoint], T],
         state: RecurrentState | None = None,
+        forward_kwargs: dict[str, Any] | None = None,
     ) -> tuple[T, RecurrentState]:
         assert len(viewpoints) > 0
 
@@ -482,7 +491,8 @@ class CanViT(nn.Module):
             mod = self.token_modulation(self.patcher.patch_positions())
 
         for vp in viewpoints:
-            out = self.forward(image=image, state=state, viewpoint=vp, modulation=mod)
+            out = self.forward(image=image, state=state, viewpoint=vp, modulation=mod,
+                               **(forward_kwargs or {}))
             state = out.state
             acc = step_fn(acc, out, vp)
 

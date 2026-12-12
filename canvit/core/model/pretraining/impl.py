@@ -4,7 +4,7 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import NamedTuple, Self
 
 import torch
 from torch import Tensor, nn
@@ -63,6 +63,14 @@ def rebuild_pretraining_config(model_config: dict) -> CanViTForPretrainingConfig
     return CanViTForPretrainingConfig(**coerce_nested_configs(model_config))
 
 
+class IntermediatePred(NamedTuple):
+    """The heads' predictions from the canvas and CLS as they stood after ``step`` blocks."""
+
+    step: int
+    scene_pred: Tensor
+    cls_pred: Tensor
+
+
 @dataclass
 class CanViTForPretrainingOutput:
     """Output of ``CanViTForPretraining.forward``.
@@ -81,6 +89,9 @@ class CanViTForPretrainingOutput:
     vpe: Tensor | None
     scene_pred: Tensor
     cls_pred: Tensor
+    intermediate: list[IntermediatePred] | None = None
+    """Opt-in (``collect_intermediate``): one entry per canvas write BEFORE the last one, in
+    order. Empty when the glimpse has a single write."""
 
 
 def _init_ln_weight(ln: nn.LayerNorm, dim: int) -> None:
@@ -229,6 +240,7 @@ class CanViTForPretraining(CanViT):
         canvas_grid_size: int | None = None,
         canvas_rope: RoPE | None = None,
         modulation: Modulation | None = None,
+        collect_intermediate: bool = False,
     ) -> CanViTForPretrainingOutput:
         """Image forward + prediction heads in one call.
 
@@ -248,7 +260,16 @@ class CanViTForPretraining(CanViT):
             canvas_grid_size=canvas_grid_size,
             canvas_rope=canvas_rope,
             modulation=modulation,
+            collect_write_snapshots=collect_intermediate,
         )
+        intermediate: list[IntermediatePred] | None = None
+        if collect_intermediate:
+            assert base.write_snapshots is not None and base.write_cls_snapshots is not None
+            intermediate = [
+                IntermediatePred(s, self.predict_teacher_scene(canvas), self.predict_scene_teacher_cls(cls))
+                for s, canvas, cls in list(zip(
+                    base.write_steps, base.write_snapshots, base.write_cls_snapshots, strict=True))[:-1]
+            ]
         scene_pred = self.predict_teacher_scene(base.state.canvas)
         cls_pred = self.predict_scene_teacher_cls(base.state.recurrent_cls)
         return CanViTForPretrainingOutput(
@@ -257,4 +278,5 @@ class CanViTForPretraining(CanViT):
             vpe=base.vpe,
             scene_pred=scene_pred,
             cls_pred=cls_pred,
+            intermediate=intermediate,
         )

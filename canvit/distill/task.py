@@ -55,7 +55,9 @@ class BoundDistillTask:
         # (through the DDP wrapper when present, so head grads are AllReduced).
         ctx = torch.no_grad() if backbone_no_grad else nullcontext()
         with ctx:
-            out = model(image=images, state=state, viewpoint=viewpoint)
+            # Passed only when on, so adapters with the plain forward signature keep working.
+            kw = {"collect_intermediate": True} if self.distill.step_loss_gamma else {}
+            out = model(image=images, state=state, viewpoint=viewpoint, **kw)
         return GlimpseOut(readout=out, state=out.state, vpe=out.vpe)
 
     def step_loss(self, readout: Any) -> Any:
@@ -539,6 +541,7 @@ class DistillRunTask:
                 cls_target=self.cls_norm(raw_cls.unsqueeze(1)).squeeze(1),
                 enable_scene_patches_loss=self.cfg.enable_scene_patches_loss,
                 enable_scene_cls_loss=self.cfg.enable_scene_cls_loss,
+                step_loss_gamma=self.cfg.step_loss_gamma,
             ),
             metric_refs={  # logging only — the raw-space cosine series
                 "scene_denorm": self.scene_norm.destandardize,
@@ -631,6 +634,7 @@ class DistillRunTask:
                             by_depth[f"{name}_K{k:02d}"] = s[src]
                 series = run_validate(
                     val_batches=val_loader.batches(),
+                    log_exits=bool(backbone.recurrence.depth_min or self.cfg.step_loss_gamma),
                     log_curves=(val_count % max(1, self.cfg.curve_every_n_vals) == 0),
                     log_pca=(val_count % max(1, self.cfg.viz_every_n_vals) == 0),
                 )

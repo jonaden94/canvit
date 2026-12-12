@@ -56,6 +56,12 @@ class Config:
     continue_prob: float = 0.5  # prob of adding another chunk to trajectory
     enable_scene_patches_loss: bool = True  # Scene (canvas) patch reconstruction loss
     enable_scene_cls_loss: bool = True  # Scene (global) CLS reconstruction loss
+    step_loss_gamma: float = 0.0
+    """Deep supervision inside a glimpse. 0 (default) = the loss reads the model only after its
+    last block. > 0: also after every earlier canvas write (blocks 4, 8, 12, ... with
+    rw_stride 2; the canvas does not change in between), same heads and targets. The glimpse
+    loss is the weighted mean, weight ``gamma ** (writes still to come)``: 1.0 = all equal,
+    0.8 = RAFT's value. A glimpse with one write (K = 4) is unaffected."""
     ema_alpha: float = 0.1  # EMA smoothing for metrics
     grad_clip: float = 1.0
     steps_per_job: int = 4_992  # Steps this job does before exiting (for SLURM arrays)
