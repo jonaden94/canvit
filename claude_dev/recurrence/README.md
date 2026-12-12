@@ -25,6 +25,9 @@ numbers (`test_recurrence.py::test_off_is_the_old_model`, and every digest test 
 | `router_hidden` | reViT router width (16) |
 | `step_embed` | bViT-TE per-step embedding |
 | `lambda_bal/z/div` | reViT aux-loss weights (1e-2 / 1e-3 / 1e-3, as in rvit) |
+| `depth_min`, `depth_sampler` | variable depth: K per optimizer step in `[depth_min, depth]`; 0 = off |
+| `time_cond` (`time_hidden`, `time_freq_dim`) | DéjàView time gates |
+| `share_canvas_attn` | loop the canvas read/write modules too |
 
 ## Decisions
 
@@ -116,3 +119,80 @@ Submitted 2026-12-01 to 1,433,600 = exp32-uniform16's last checkpoint (last val 
 sides is 1,425,408; exp32 never ran its LR-drop phase): bvit s0/1/2 = 17713011/2/3, revit
 s0/1/2 = 17713014/5/6. The IN21k workspace u25995-inet21k-feat2 expires 2026-12-21 with no
 extensions left.
+
+Outcome: NONE of the six runs reached 1,433,600. From 2026-12-11 13:52 on every task died in
+~20 s with `srun: fatal: NodeAddr count must equal that of NodeName records` (a SLURM
+configuration fault on the cluster, not our code), which used up the rest of the arrays. Last
+checkpoints: bvit 1,179,648 / 991,232 / 983,040, revit 1,122,304 / 892,928 / 827,392. All are
+end-of-job checkpoints, so resubmitting exp48.sh continues them.
+
+## exp48, longer runs, 2026-12-12
+
+Last step validated on every run of both arms, 819,200 (mean ± sd, 3 seeds; ViT one seed):
+
+| | scene_cos_raw | cls_cos_raw | top1 t0 | top1 t9 |
+|---|---:|---:|---:|---:|
+| ViT | 0.912 | 0.831 | 73.8 | 75.4 |
+| bViT | 0.857 ± 0.000 | 0.654 ± 0.003 | 48.8 ± 0.7 | 54.3 ± 3.4 |
+| reViT E=4 | 0.878 ± 0.001 | 0.722 ± 0.005 | 58.1 ± 1.5 | 66.4 ± 0.4 |
+
+* bViT seed 0 at 1,171,456: scene 0.862, cls 0.667, top1 t9 59.4 (ViT there: 0.915, 0.842,
+  78.5). ViT passed bViT's scene and cls values at step 147,456.
+* The scene gap stopped widening: ViT − bViT 0.048 (197k), 0.052 (401k), 0.054 (819k),
+  0.053 (1.17M, seed 0).
+* Whole model 95.2 M (ViT) vs 17.2 M (bViT); bViT's canvas read/write modules (9.5 M) are
+  larger than its trunk (7.1 M). Compute per glimpse is the same.
+
+## Variable depth (DéjàView), 2026-12-12
+
+Burzio et al., arXiv:2605.30215: the bViT block, but K is drawn per training step, so one
+checkpoint serves a range of K. Launcher `slurm/runs/exp49_variable_depth/exp49.sh`.
+
+**Evidence that it transfers to recognition** (recurrent-vit, bViT-B, IN1k, 300 epochs, seed 0,
+val top-1 of the final weights; one seed, so differences below ~0.5 are not established):
+
+| model \ K at test | 4 | 8 | 12 | 16 | 24 |
+|---|---:|---:|---:|---:|---:|
+| trained at that K only | 70.5 | 76.3 | 78.1 | 77.6 | 78.0 |
+| the K=12 model at other K | 0.2 | 38.8 | 78.1 | 41.5 | 7.4 |
+| K in [4,16], no gates | 37.5 | 75.5 | 76.9 | 76.6 | 75.6 |
+| K in [4,16], time gates | 52.8 | 77.3 | 78.5 | 78.5 | 50.2 |
+
+**What was ported, and where it had to differ from the paper**
+
+* K is drawn once per OPTIMIZER STEP (`sample_depth`, from `(seed, step)`), and holds for the
+  whole rollout: every glimpse, every branch, every rank. The paper has one forward per step,
+  so it has no such choice. K per glimpse is a different experiment.
+* Loss only on the result of the last block, as in the paper: no change, CanViT's losses
+  already read the canvas and CLS after the full glimpse.
+* Time gates act on the trunk block only (attention branch, MLP branch, output), zero-init.
+  The canvas read/write modules are not gated. Not in the paper because it has no canvas.
+* Canvas schedule: recomputed for K by `compute_rw_positions` (1 read + 1 write at K=4,
+  4 + 4 at K=16). By default module i serves the i-th read/write, so later modules train only
+  on the larger K. Kept unshared so that at K=12 the model is exp48's bViT plus gates.
+  `share_canvas_attn` loops them, at 3.2 M instead of 12.6 M parameters; it is also the only
+  way to run K > `depth`.
+* Range [4, 16] instead of the paper's [8, 16]: mean K = 12 = exp48's fixed depth, so average
+  trunk compute matches, and it is the range tested in recurrent-vit.
+* `torch.compile`: variable-depth runs compile the block and the canvas modules, not the whole
+  forward. That would make one graph per K, and torch stops compiling after 8.
+* A frozen trunk (probe, policy_only) always runs at `depth`. To use another K:
+  `with model.backbone.at_depth(K): ...`. Distill validation reports K = 4, 8, 12 as
+  `val/{scene_cos_raw,cls_cos_raw,in1k_tts_top1}_K{04,08,12}` on the same glimpses as K = 16.
+  ade20k / in1k evaluation has no depth option yet.
+
+**Checked 2026-12-12** (V100, real distill data, batch 64, 2 x 64 steps incl. a resume): K
+changes every step and resumes with the same sequence, step time scales with K, no recompile
+on a new K, peak 17.7 GB at K = 16. With depth fixed nothing moved: the eight task digests give
+the same hashes before and after the change (they differ from the recorded ones on that node's
+CPU, before the change as well), and the rollout parity digest passes. Not yet run on an A100.
+
+* Compile cost, vitb16, 2 glimpses, batch 32, V100 fp16: whole forward 158 ms per step but
+  ~125 s of compiling per K; block-wise 174 ms and ~20 s once; eager 316 ms.
+* Do not judge speed on a V100: validation runs in bf16, which that GPU cannot compile, and
+  torch then leaves the block-wise modules eager for training too (2x slower).
+* Found on the way, NOT fixed because it is shared trainer code: `DistillRunTask.evaluate`
+  enters the same `torch.autocast` object twice (`with amp:` around `validate`, and again in
+  `compute_raw_targets`), so autocast stays ON (bf16) after the first validation for the rest
+  of the job. In a minimal bf16 test it changed no gradient; on a GPU without bf16 the first
+  training step with viz crashes on a dtype mismatch. Fix: give the inner one its own object.
