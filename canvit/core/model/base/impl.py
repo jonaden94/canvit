@@ -216,16 +216,22 @@ class CanViT(nn.Module):
         ReadCls = CanvasReadAttentionFull if cfg.canvas_proj_mode == "full" else CanvasReadAttention
         WriteCls = CanvasWriteAttentionFull if cfg.canvas_proj_mode == "full" else CanvasWriteAttention
 
+        # One module per position, or a single looped one (recurrence.share_canvas_attn).
+        self._share_canvas_attn = cfg.recurrence.enabled and cfg.recurrence.share_canvas_attn
+        n_read, n_write = len(read_after), len(write_after)
+        if self._share_canvas_attn:
+            n_read, n_write = min(n_read, 1), 1
+
         self.canvas_read = nn.ModuleList([
             ReadCls(local_dim=local_dim, canvas_dim=canvas_dim, num_heads=cfg.canvas_num_heads)
-            for _ in range(len(read_after))
+            for _ in range(n_read)
         ])
         assert (cfg.canvas_update_mode == "convex") == (cfg.gate_bias_init is not None), \
             f"convex mode requires gate_bias_init, got mode={cfg.canvas_update_mode}, gate_bias_init={cfg.gate_bias_init}"
         self.canvas_write = nn.ModuleList([
             WriteCls(local_dim=local_dim, canvas_dim=canvas_dim,
                      num_heads=cfg.canvas_num_heads, gate_bias_init=cfg.gate_bias_init)
-            for _ in range(len(write_after))
+            for _ in range(n_write)
         ])
 
         log.info(f"Canvas attention: {len(read_after)} reads, {len(write_after)} writes, "
@@ -393,22 +399,31 @@ class CanViT(nn.Module):
         # reViT depth gates [n_blocks, E] (image-independent, tiny); None unless the
         # backbone has an expert bank. run_block(t) == blocks[t](...) without recurrence.
         gates = self.backbone.depth_gates()
+        scales = self.backbone.time_scales()  # DéjàView time gates; None unless time_cond
 
-        for block_idx in range(self.backbone.n_blocks):
+        # Steps this forward runs: n_blocks unless inside `backbone.at_depth(K)`, where the
+        # read/write schedule is the one a K-step model would have (always ends with a write).
+        depth = self.backbone.active_depth
+        read_after, write_after = self.read_after_blocks, self.write_after_blocks
+        if depth != self.backbone.n_blocks:
+            read_after, write_after = compute_rw_positions(
+                depth, self.cfg.rw_stride, enable_reads=self.cfg.enable_reads)
+
+        for block_idx in range(depth):
             block_mod = mod.block[block_idx] if mod is not None else None
-            local = self.backbone.run_block(block_idx, local, local_rope_backbone, block_mod, gates)
+            local = self.backbone.run_block(block_idx, local, local_rope_backbone, block_mod, gates, scales)
 
-            if read_idx < len(self.read_after_blocks) and block_idx == self.read_after_blocks[read_idx]:
+            if read_idx < len(read_after) and block_idx == read_after[read_idx]:
                 read_mod = mod.read[read_idx] if (mod is not None and mod.read) else None
-                read_out = self.canvas_read[read_idx](
+                read_out = self.canvas_read[0 if self._share_canvas_attn else read_idx](
                     query=local, kv=canvas, query_rope=local_rope_xattn, kv_rope=spatial_rope, mod=read_mod
                 )
                 local = local + read_out
                 read_idx += 1
 
-            if write_idx < len(self.write_after_blocks) and block_idx == self.write_after_blocks[write_idx]:
+            if write_idx < len(write_after) and block_idx == write_after[write_idx]:
                 write_mod = mod.write[write_idx] if (mod is not None and mod.write) else None
-                write_out = self.canvas_write[write_idx](
+                write_out = self.canvas_write[0 if self._share_canvas_attn else write_idx](
                     query=canvas, kv=local, query_rope=spatial_rope, kv_rope=local_rope_xattn, mod=write_mod
                 )
                 canvas = write_out if self.cfg.canvas_update_mode == "convex" else canvas + write_out

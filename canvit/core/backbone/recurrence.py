@@ -1,6 +1,6 @@
 """Single-block recurrence for the CanViT backbone: bViT and reViT, behind one switch.
 
-Two papers, one config (:class:`RecurrenceConfig`). ``enabled=False`` (the default) builds
+Three papers, one config (:class:`RecurrenceConfig`). ``enabled=False`` (the default) builds
 the standard backbone of independent blocks, bit-identical to before this module existed.
 
 * **bViT** — Byra et al., *Investigating Single-Block Recurrence in Vision Transformers for
@@ -16,6 +16,12 @@ the standard backbone of independent blocks, bit-identical to before this module
   for every image and token), so this is not token routing. Trained with three auxiliary
   losses (Eq. 6, 8, 9) that depend on parameters only: :func:`aux_losses`.
 
+* **Variable depth** — Burzio et al., *Déjà View: Looping Transformers for Multi-View 3D
+  Reconstruction*, arXiv:2605.30215. The bViT block, but every optimizer step draws its own
+  number of block evaluations ``K`` in ``[depth_min, depth]`` (:func:`sample_depth`), so ONE
+  checkpoint runs at any ``K`` of that range. ``time_cond`` adds the paper's gates (Eq. 2):
+  step ``k`` of ``K`` is told the interval ``(k/K, (k+1)/K)``, see :class:`TimeGates`.
+
 Ported from the standalone ImageNet implementation in ``recurrent-vit`` (``rvit/model.py``),
 which reproduces bViT's ViT-S / bViT-S ImageNet numbers.
 
@@ -27,13 +33,20 @@ How it maps onto CanViT (see ``ViTBackbone``):
 * ``backbone.blocks`` holds only ``n_templates`` parameterised blocks; step ``t`` runs
   ``blocks[t % n_templates]`` (bViT Table 3 "(2B,6S)" = 2 blocks looped 6 times).
 * Canvas read/write cross-attention is NOT shared: every read/write position keeps its own
-  weights, exactly as in the non-recurrent model. Only the ViT trunk recurs.
+  weights, exactly as in the non-recurrent model. Only the ViT trunk recurs. At a smaller
+  ``K`` the schedule is recomputed for ``K`` and the FIRST modules are used (the i-th read of
+  the glimpse is always module i). ``share_canvas_attn`` loops them too: one read and one
+  write module, for every position.
+* ``n_blocks`` is the LARGEST trained depth and the default at inference; the depth in force
+  is ``backbone.active_depth``, changed only inside ``with backbone.at_depth(K):``.
 """
 
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -67,12 +80,108 @@ class RecurrenceConfig:
     """reViT router z-loss weight (Eq. 8)."""
     lambda_div: float = 1e-3
     """reViT expert-diversity loss weight (Eq. 9)."""
+    depth_min: int = 0
+    """Variable depth (DéjàView Sec. 3.4): while the backbone trains, each optimizer step
+    draws ``K`` in ``[depth_min, depth]``, one ``K`` for the whole rollout (every glimpse,
+    every branch, every rank). 0 = fixed depth. Evaluation uses ``depth`` unless told
+    otherwise. Needs ``n_templates=1``, ``n_experts=1`` and ``step_embed=False``."""
+    depth_sampler: Literal["beta21", "uniform"] = "beta21"
+    """``beta21``: K ~ Beta(2, 1) scaled into the range and rounded, the paper's choice; it
+    favours large K (mean ``depth_min + 2/3 * (depth - depth_min)``). ``uniform``: all K
+    equally often, better at the smallest K and worse at the largest (paper Table 11)."""
+    time_cond: bool = False
+    """DéjàView time gates (Eq. 2): channel scales on the attention branch, the MLP branch
+    and the block output, computed from the step's time interval. Identity at init."""
+    time_hidden: int = 128
+    """Hidden width of the time-gate MLP (paper does not state one; 128 as in rvit)."""
+    time_freq_dim: int = 64
+    """Sinusoidal embedding width per time value (paper does not state one)."""
+    share_canvas_attn: bool = False
+    """Loop the canvas read/write cross-attention as well: one read and one write module for
+    all positions. Required to run at ``K > depth`` (there is no module for the extra
+    positions otherwise)."""
 
     def __post_init__(self) -> None:
         assert self.n_templates >= 1, f"n_templates must be >= 1, got {self.n_templates}"
         assert self.n_experts >= 1, f"n_experts must be >= 1, got {self.n_experts}"
         assert self.depth is None or self.depth >= 1, f"depth must be >= 1, got {self.depth}"
         assert self.router_hidden >= 1
+        assert self.time_hidden >= 1 and self.time_freq_dim % 2 == 0
+        assert self.depth_min >= 0, f"depth_min must be >= 0, got {self.depth_min}"
+        assert not self.depth_min or self.depth_agnostic, (
+            "variable depth (depth_min > 0) needs n_templates=1, n_experts=1 and step_embed=False: "
+            "the others tie parameters to a fixed step index"
+        )
+
+    @property
+    def depth_agnostic(self) -> bool:
+        """No trunk parameter belongs to a particular step, so any number of steps runs."""
+        return self.n_templates == 1 and self.n_experts == 1 and not self.step_embed
+
+
+def sample_depth(rec: RecurrenceConfig, depth: int, *, seed: int, step: int) -> int:
+    """``K`` for optimizer step ``step``; ``depth`` (the largest) when depth is fixed.
+
+    A function of ``(seed, step)`` only: every DDP rank and every resumed SLURM job draws the
+    same ``K`` without communication, and no global RNG is consumed.
+    """
+    if not rec.depth_min:
+        return depth
+    rng = random.Random(seed * 1_000_003 + step)
+    if rec.depth_sampler == "uniform":
+        return rng.randint(rec.depth_min, depth)
+    return round(rec.depth_min + rng.betavariate(2.0, 1.0) * (depth - rec.depth_min))
+
+
+def eval_depths(rec: RecurrenceConfig, depth: int) -> list[int]:
+    """The extra depths validated besides ``depth``: ``depth_min`` and every multiple of 4
+    below ``depth``, plus ``depth + 4`` and ``depth + 8`` (extrapolation) when the canvas
+    attention is shared. Empty for a fixed-depth model."""
+    if not rec.depth_min:
+        return []
+    ks = {rec.depth_min} | {k for k in range(4, depth, 4) if k > rec.depth_min}
+    if rec.share_canvas_attn:
+        ks |= {depth + 4, depth + 8}
+    return sorted(ks)
+
+
+class TimeGates(nn.Module):
+    """DéjàView Eq. 2: ``(s_attn, s_mlp, s_out) = 1 + MLP(gamma(t_k, t_{k+1}))``, t_k = k/K.
+
+    ``gamma`` concatenates sinusoidal embeddings of both interval ends. The output layer is
+    zero-initialised, so all scales start at exactly 1 (= the plain block). They depend on
+    ``(k, K)`` only, never on the image. Conditioning on the interval instead of the step
+    index is what lets one block tell "step 4 of 4" from "step 4 of 16".
+    """
+
+    def __init__(self, dim: int, hidden: int, freq_dim: int) -> None:
+        super().__init__()
+        self.dim, self.freq_dim = dim, freq_dim
+        self.fc1 = nn.Linear(2 * freq_dim, hidden)
+        self.fc2 = nn.Linear(hidden, 3 * dim)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # fc1 keeps PyTorch's default init, as in DepthRouter.
+        self.fc1.reset_parameters()
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def _embed(self, t: Tensor) -> Tensor:
+        """``[K]`` times in [0, 1] -> ``[K, freq_dim]``."""
+        half = self.freq_dim // 2
+        freqs = torch.exp(-math.log(10000.0) * torch.arange(half, device=t.device) / half)
+        args = 1000.0 * t[:, None] * freqs[None]  # diffusion-style timestep scale
+        return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+
+    def forward(self, depth: int) -> Tensor:
+        """``[depth, 3, dim]`` scales for a ``depth``-step pass. Always fp32: in bf16, values
+        near 1 are quantised in steps of ~0.008."""
+        device = self.fc1.weight.device
+        with torch.autocast(device_type=device.type, enabled=False):
+            t = torch.arange(depth + 1, device=device, dtype=torch.float32) / depth
+            emb = torch.cat([self._embed(t[:-1]), self._embed(t[1:])], dim=-1)
+            return (1.0 + self.fc2(F.silu(self.fc1(emb)))).view(depth, 3, self.dim)
 
 
 class ExpertMLP(nn.Module):
@@ -175,5 +284,6 @@ def expert_weight_cos_max(expert_banks: list[ExpertMLP]) -> float:
 
 
 __all__ = [
-    "DepthRouter", "ExpertMLP", "RecurrenceConfig", "aux_losses", "expert_weight_cos_max",
+    "DepthRouter", "ExpertMLP", "RecurrenceConfig", "TimeGates", "aux_losses", "eval_depths",
+    "expert_weight_cos_max", "sample_depth",
 ]

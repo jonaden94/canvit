@@ -7,6 +7,7 @@ CPU. Real-data ``build_loaders``/``evaluate`` + the ``python -m canvit_pretrain.
 dispatch are validated against the datasets separately.
 """
 
+import pytest
 import torch
 
 from canvit.ade20k.data import IGNORE_LABEL, NUM_CLASSES
@@ -115,6 +116,61 @@ def test_loop_adds_revit_aux_loss_when_backbone_trains(tmp_path):
     for k in ("recurrence/aux_bal", "recurrence/aux_z", "recurrence/aux_div",
               "recurrence/gate_max", "recurrence/w_cos_max"):
         assert k in logged[-1], k
+
+
+@pytest.mark.parametrize("train_backbone", [True, False])
+def test_loop_varies_depth_only_while_the_backbone_trains(train_backbone, monkeypatch):
+    """Variable depth: the loop draws K per step, EVERY glimpse of the step runs K blocks,
+    and the trunk is back at full depth afterwards. A frozen trunk never leaves full depth."""
+    from canvit.core import CanViTConfig
+    from canvit.core.backbone import RecurrenceConfig, ViTBackbone
+    from canvit.core.backbone.recurrence import sample_depth
+    from canvit.core.model.base.config import serialize_canvit_config
+
+    rec = RecurrenceConfig(enabled=True, depth=6, depth_min=2, time_cond=True)
+    torch.manual_seed(0)
+    seg = CanViTForSemanticSegmentation(
+        backbone_name="vits16", model_config=serialize_canvit_config(CanViTConfig(recurrence=rec)),
+        num_classes=NUM_CLASSES)
+    go = GroupOptim(lr=1e-3, schedule=ScheduleSpec(kind="warmup_constant", warmup_steps=1))
+    groups = {"head": list(seg.head.parameters())}
+    if train_backbone:
+        spec = TrainSpec.finetune(bptt=BpttSpec(mode="full", horizon=2), optim={"backbone": go, "head": go})
+        groups["backbone"] = list(seg.canvit.parameters())
+    else:
+        spec = TrainSpec.probe(bptt=BpttSpec(mode="none", horizon=2), optim={"head": go})
+    apply_requires_grad(model=seg, head=seg.head, joint=None, spec=spec)
+    opt, sched = build_optimizer_and_scheduler(spec, groups)
+    selector = RandomSelector(is_foveated=False, foveated_scale=FoveatedScaleConfig(), min_viewpoint_scale=0.05)
+
+    n_blocks_run = 0
+    orig = ViTBackbone.run_block
+
+    def counting(self, *a, **kw):
+        nonlocal n_blocks_run
+        n_blocks_run += 1
+        return orig(self, *a, **kw)
+
+    monkeypatch.setattr(ViTBackbone, "run_block", counting)
+    logged: list[dict] = []
+    n_steps, n_glimpses, seed = 5, 2, 7
+    run_training_loop(
+        task=_StubAdeTask(), model=seg, head=seg.head, optimizer=opt, scheduler=sched,
+        selector=selector, spec=spec, branches=[ViewpointType.FULL], canvas_grid=_G,
+        device=torch.device("cpu"), train_batches=_batches(), n_steps=n_steps, seed=seed,
+        task_name="ade20k", model_config={}, log_every=1,
+        on_log=lambda step, m: logged.append(dict(m)),
+    )
+    if train_backbone:
+        ks = [sample_depth(rec, 6, seed=seed, step=s) for s in range(n_steps)]
+        assert len(set(ks)) > 1  # the seed really exercises several depths
+        assert [m["recurrence/depth"] for m in logged] == ks
+        assert logged[-1]["recurrence/time_out_maxdev"] > 0  # the gates train
+    else:
+        ks = [6] * n_steps
+        assert all("recurrence/depth" not in m for m in logged)
+    assert n_blocks_run == n_glimpses * sum(ks)
+    assert seg.canvit.backbone.active_depth == 6
 
 
 def test_best_checkpoint_tracks_max_and_leaves_latest_alone(tmp_path):

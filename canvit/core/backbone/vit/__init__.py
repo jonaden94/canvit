@@ -2,6 +2,8 @@
 
 import logging
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import torch
@@ -12,6 +14,7 @@ from canvit.core.backbone.recurrence import (
     DepthRouter,
     ExpertMLP,
     RecurrenceConfig,
+    TimeGates,
     aux_losses,
     expert_weight_cos_max,
 )
@@ -107,6 +110,9 @@ class ViTBlock(nn.Module):
     ``n_experts > 1`` (reViT, see ``canvit.core.backbone.recurrence``): the MLP is an
     ``ExpertMLP`` bank and ``forward`` must get this step's depth ``gate`` (``[E]``).
     With ``n_experts == 1`` (default) the MLP is the plain ``MLP`` and ``gate`` is unused.
+
+    ``scales`` (DéjàView time gates, ``[3, D]``; standard block only): channel scales on the
+    attention branch, the MLP branch and the block output. ``None`` = the plain block.
     """
 
     def __init__(
@@ -139,7 +145,13 @@ class ViTBlock(nn.Module):
 
     def forward(
         self, x: Tensor, rope: RoPE, mod: Tensor | None = None, gate: Tensor | None = None,
+        scales: Tensor | None = None,
     ) -> Tensor:
+        if scales is not None:
+            s_attn, s_mlp, s_out = scales.unbind(0)
+            x = x + s_attn * self.ls1(self.attn(self.norm1(x), rope))
+            x = x + s_mlp * self.ls2(self._ffn(self.norm2(x), gate))
+            return s_out * x
         if not self.modulated:
             x = x + self.ls1(self.attn(self.norm1(x), rope))
             return x + self.ls2(self._ffn(self.norm2(x), gate))
@@ -170,11 +182,15 @@ class ViTBackbone(nn.Module):
     ``canvit.core.backbone.recurrence``) ``blocks`` holds only ``n_templates`` shared
     blocks and step ``t`` runs ``blocks[t % n_templates]``, optionally with a reViT
     depth-router gate over an expert FFN bank and a bViT-TE step embedding.
+
+    ``active_depth`` is the number of steps the next forward runs. It equals ``n_blocks``
+    except inside ``with backbone.at_depth(K):``.
     """
 
     embed_dim: int
     num_heads: int
     n_blocks: int
+    active_depth: int
     patch_size_px: int
     ffn_ratio: float
     rope_base: float
@@ -210,7 +226,15 @@ class ViTBackbone(nn.Module):
             assert n_blocks % rec.n_templates == 0, (
                 f"recurrence: depth {n_blocks} must be a multiple of n_templates {rec.n_templates}"
             )
+            assert rec.depth_min < n_blocks, (
+                f"recurrence: depth_min {rec.depth_min} must be below the depth {n_blocks}"
+            )
+            assert not (modulated and (rec.depth_min or rec.time_cond)), (
+                "recurrence: depth_min / time_cond are not supported on a '*_modulate' backbone "
+                "(its modulation is per step index)"
+            )
         self.n_blocks = n_blocks
+        self.active_depth = n_blocks
         self.n_templates = rec.n_templates if rec.enabled else n_blocks
         n_experts = rec.n_experts if rec.enabled else 1
         self.patch_size_px = patch_size
@@ -240,11 +264,16 @@ class ViTBackbone(nn.Module):
         self.step_embed: nn.Parameter | None = None
         if rec.enabled and rec.step_embed:
             self.step_embed = nn.Parameter(torch.zeros(n_blocks, embed_dim))
+        self.time_gates: TimeGates | None = None
+        if rec.enabled and rec.time_cond:
+            self.time_gates = TimeGates(embed_dim, rec.time_hidden, rec.time_freq_dim)
         self._init_weights()
         if rec.enabled:
             log.info(
-                "Recurrent backbone: depth=%d, n_templates=%d, n_experts=%d, step_embed=%s",
+                "Recurrent backbone: depth=%d, n_templates=%d, n_experts=%d, step_embed=%s, "
+                "depth_min=%d (%s), time_cond=%s, share_canvas_attn=%s",
                 n_blocks, self.n_templates, n_experts, rec.step_embed,
+                rec.depth_min, rec.depth_sampler, rec.time_cond, rec.share_canvas_attn,
             )
 
     _depth_coord: Tensor
@@ -270,12 +299,42 @@ class ViTBackbone(nn.Module):
             # The loop above trunc_normal'd the router's Linears too; restore its own init
             # (default-init fc1, zero fc2 -> uniform gates). See DepthRouter.reset_parameters.
             self.router.reset_parameters()
+        if self.time_gates is not None:  # same reason: its fc2 must be zero (scales = 1)
+            self.time_gates.reset_parameters()
 
     @property
     def head_dim(self) -> int:
         return self.embed_dim // self.num_heads
 
     # ------------------------------------------------------------------ recurrence
+
+    @contextmanager
+    def at_depth(self, depth: int) -> Iterator[None]:
+        """Run every forward inside the block with ``depth`` steps instead of ``n_blocks``.
+
+        This is the inference-time compute knob of a variable-depth model. A context manager,
+        not a ``forward`` argument, because the depth must be the same for all glimpses of a
+        rollout and the callers between here and the trainer have no use for it.
+        """
+        if depth != self.n_blocks:
+            rec = self.recurrence
+            assert rec.enabled and rec.depth_agnostic and not self.modulated, (
+                "only a single-block bViT trunk can change its depth"
+            )
+            assert depth >= 1 and (depth < self.n_blocks or rec.share_canvas_attn), (
+                f"depth {depth} > {self.n_blocks} needs recurrence.share_canvas_attn: there is no "
+                "canvas read/write module for the extra positions"
+            )
+        previous, self.active_depth = self.active_depth, depth
+        try:
+            yield
+        finally:
+            self.active_depth = previous
+
+    def time_scales(self) -> Tensor | None:
+        """DéjàView gates ``[active_depth, 3, D]`` (fp32), or ``None`` without ``time_cond``.
+        Image-independent: compute once per forward, row ``t`` goes to ``run_block``."""
+        return None if self.time_gates is None else self.time_gates(self.active_depth)
 
     def router_logits(self) -> Tensor | None:
         """reViT router logits ``[n_blocks, E]`` (``None`` without an expert bank)."""
@@ -291,14 +350,15 @@ class ViTBackbone(nn.Module):
 
     def run_block(
         self, t: int, x: Tensor, rope: RoPE, mod: Tensor | None = None,
-        gates: Tensor | None = None,
+        gates: Tensor | None = None, scales: Tensor | None = None,
     ) -> Tensor:
-        """Computational step ``t`` (``0 <= t < n_blocks``). Without recurrence this is
+        """Computational step ``t`` (``0 <= t < active_depth``). Without recurrence this is
         exactly ``self.blocks[t](x, rope, mod)``."""
         if self.step_embed is not None:
             x = x + self.step_embed[t].to(x.dtype)
         block = self.blocks[t % self.n_templates]
-        return block(x, rope, mod, None if gates is None else gates[t])
+        return block(x, rope, mod, None if gates is None else gates[t],
+                     None if scales is None else scales[t])
 
     def expert_banks(self) -> list[ExpertMLP]:
         return [b.mlp for b in self.blocks if isinstance(b.mlp, ExpertMLP)]  # type: ignore[union-attr]
@@ -317,9 +377,16 @@ class ViTBackbone(nn.Module):
 
     @torch.no_grad()
     def recurrence_stats(self) -> dict[str, float]:
-        """Logging diagnostics for reViT: ``gate_max`` (max gate over all steps; 1/E =
-        still uniform) and ``w_cos_max`` (-> 1.0 = experts collapsed). ``{}`` otherwise."""
+        """Logging diagnostics. reViT: ``gate_max`` (max gate over all steps; 1/E = still
+        uniform) and ``w_cos_max`` (-> 1.0 = experts collapsed). Time gates:
+        ``time_{attn,mlp,out}_maxdev``, the largest ``|scale - 1|`` at the full depth (0 =
+        still the plain block). ``{}`` for everything else."""
+        stats: dict[str, float] = {}
         g = self.depth_gates()
-        if g is None:
-            return {}
-        return {"gate_max": g.max().item(), "w_cos_max": expert_weight_cos_max(self.expert_banks())}
+        if g is not None:
+            stats |= {"gate_max": g.max().item(),
+                      "w_cos_max": expert_weight_cos_max(self.expert_banks())}
+        if self.time_gates is not None:
+            dev = (self.time_gates(self.n_blocks) - 1.0).abs().amax(dim=(0, 2))
+            stats |= {f"time_{n}_maxdev": v.item() for n, v in zip(("attn", "mlp", "out"), dev)}
+        return stats

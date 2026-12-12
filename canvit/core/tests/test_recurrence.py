@@ -13,9 +13,10 @@ import torch
 from canvit.core import CanViT, CanViTConfig, Viewpoint, create_backbone
 from canvit.core.backbone import RecurrenceConfig
 from canvit.core.backbone.dinov3_init import load_dinov3_weights_into_backbone
-from canvit.core.backbone.recurrence import ExpertMLP
+from canvit.core.backbone.recurrence import ExpertMLP, eval_depths, sample_depth
 from canvit.core.backbone.vit import MLP
 from canvit.core.model.base.config import rebuild_canvit_config, serialize_canvit_config
+from canvit.core.model.base.impl import compute_rw_positions
 
 GLIMPSE = 64  # vits16 -> 4x4 patches
 CANVAS_GRID = 8
@@ -167,6 +168,116 @@ def test_revit_with_modulated_backbone():
     assert torch.isfinite(_forward(m).state.canvas).all()
 
 
+# --------------------------------------------------------------------------- variable depth
+
+VDEPTH = RecurrenceConfig(enabled=True, depth=16, depth_min=4)
+
+
+@pytest.mark.parametrize("k", [4, 5, 6, 7, 10, 13, 15])
+def test_at_depth_equals_a_model_built_at_that_depth(k):
+    """The property the whole feature rests on: running the 16-step model at K is exactly the
+    K-step model with the same weights, canvas schedule included."""
+    big = _model(VDEPTH).eval()
+    small = _model(RecurrenceConfig(enabled=True, depth=k)).eval()
+    # The K-step model has fewer read/write modules: it must get the FIRST ones.
+    small.load_state_dict({n: v for n, v in big.state_dict().items() if n in small.state_dict()},
+                          strict=True)
+    with torch.inference_mode(), big.backbone.at_depth(k):
+        a = _forward(big)
+    with torch.inference_mode():
+        b = _forward(small)
+    assert torch.equal(a.state.canvas, b.state.canvas)
+    assert torch.equal(a.local_patches, b.local_patches)
+    assert big.backbone.active_depth == 16  # restored on exit
+
+
+@pytest.mark.parametrize("stride", [1, 2, 3])
+def test_every_smaller_depth_has_enough_canvas_modules(stride):
+    reads, writes = zip(*[compute_rw_positions(k, stride) for k in range(1, 25)])
+    for seq in (reads, writes):
+        assert [len(x) for x in seq] == sorted(len(x) for x in seq)
+
+
+def test_at_depth_guards():
+    bb = create_backbone("vits16", recurrence=VDEPTH)
+    with pytest.raises(AssertionError, match="share_canvas_attn"), bb.at_depth(20):
+        pass
+    for rec in (None, REVIT, RecurrenceConfig(enabled=True, step_embed=True),
+                RecurrenceConfig(enabled=True, n_templates=2)):
+        with pytest.raises(AssertionError, match="single-block"), \
+                create_backbone("vits16", recurrence=rec).at_depth(8):
+            pass
+    with pytest.raises(AssertionError, match="variable depth"):
+        RecurrenceConfig(enabled=True, n_experts=4, depth_min=4)
+    with pytest.raises(AssertionError, match="depth_min"):
+        create_backbone("vits16", recurrence=RecurrenceConfig(enabled=True, depth_min=12))
+    with pytest.raises(AssertionError, match="_modulate"):
+        create_backbone("vits16_modulate", recurrence=RecurrenceConfig(enabled=True, time_cond=True))
+
+
+def test_at_depth_restores_after_an_exception():
+    bb = create_backbone("vits16", recurrence=VDEPTH)
+    with pytest.raises(RuntimeError), bb.at_depth(5):
+        raise RuntimeError
+    assert bb.active_depth == 16
+
+
+def test_time_gates_are_identity_at_init_then_learn():
+    plain = _model(VDEPTH).eval()
+    gated = _model(dataclasses.replace(VDEPTH, time_cond=True)).eval()
+    missing, unexpected = gated.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected and all(k.startswith("backbone.time_gates.") for k in missing)
+    for k in (4, 9, 16):
+        with torch.inference_mode(), plain.backbone.at_depth(k), gated.backbone.at_depth(k):
+            assert torch.equal(_forward(plain).state.canvas, _forward(gated).state.canvas)
+            assert gated.backbone.time_scales().shape == (k, 3, 384)
+    assert gated.backbone.recurrence_stats() == {
+        "time_attn_maxdev": 0.0, "time_mlp_maxdev": 0.0, "time_out_maxdev": 0.0}
+
+    torch.nn.init.normal_(gated.backbone.time_gates.fc2.weight, std=0.1)
+    s4, s16 = gated.backbone.time_gates(4), gated.backbone.time_gates(16)
+    assert not torch.allclose(s4[3], s16[3])  # step 4 of 4 is not step 4 of 16
+    out = _forward(gated)
+    (out.state.canvas.square().mean() + out.local_patches.square().mean()).backward()
+    assert all(p.grad.abs().sum() > 0 for p in gated.backbone.time_gates.parameters())
+
+
+def test_shared_canvas_attention_runs_beyond_the_trained_depth():
+    m = _model(dataclasses.replace(VDEPTH, share_canvas_attn=True)).eval()
+    assert len(m.canvas_read) == len(m.canvas_write) == 1
+    assert len(_model(VDEPTH).canvas_write) == 4
+    for k in (4, 16, 24):
+        with torch.inference_mode(), m.backbone.at_depth(k):
+            assert torch.isfinite(_forward(m).state.canvas).all()
+
+
+def test_sample_depth():
+    ks = [sample_depth(VDEPTH, 16, seed=3, step=s) for s in range(20000)]
+    assert set(ks) == set(range(4, 17))
+    assert sum(ks) / len(ks) == pytest.approx(12.0, abs=0.1)  # 4 + 2/3 * 12
+    assert ks == [sample_depth(VDEPTH, 16, seed=3, step=s) for s in range(20000)]
+    uni = dataclasses.replace(VDEPTH, depth_sampler="uniform")
+    us = [sample_depth(uni, 16, seed=3, step=s) for s in range(20000)]
+    assert set(us) == set(range(4, 17)) and sum(us) / len(us) == pytest.approx(10.0, abs=0.1)
+    assert sample_depth(BVIT, 12, seed=0, step=7) == 12  # fixed depth
+
+
+def test_eval_depths():
+    assert eval_depths(BVIT, 12) == []
+    assert eval_depths(VDEPTH, 16) == [4, 8, 12]
+    assert eval_depths(dataclasses.replace(VDEPTH, depth_min=6), 16) == [6, 8, 12]
+    assert eval_depths(dataclasses.replace(VDEPTH, share_canvas_attn=True), 16) == [4, 8, 12, 20, 24]
+
+
+def test_config_from_before_variable_depth_loads_as_fixed_depth():
+    """exp48's checkpoints carry a recurrence dict without the new fields."""
+    d = serialize_canvit_config(CanViTConfig(recurrence=BVIT))
+    for f in ("depth_min", "depth_sampler", "time_cond", "time_hidden", "time_freq_dim",
+              "share_canvas_attn"):
+        del d["recurrence"][f]
+    assert rebuild_canvit_config(d).recurrence == BVIT
+
+
 # --------------------------------------------------------------------------- plumbing
 
 
@@ -178,7 +289,10 @@ def test_backbone_and_config_must_agree():
 
 
 @pytest.mark.parametrize("rec", [RecurrenceConfig(), BVIT, REVIT,
-                                 RecurrenceConfig(enabled=True, n_templates=2, depth=8)])
+                                 RecurrenceConfig(enabled=True, n_templates=2, depth=8),
+                                 RecurrenceConfig(enabled=True, depth=16, depth_min=4,
+                                                  depth_sampler="uniform", time_cond=True,
+                                                  share_canvas_attn=True)])
 def test_config_roundtrip(rec):
     cfg = CanViTConfig(recurrence=rec)
     assert rebuild_canvit_config(serialize_canvit_config(cfg)).recurrence == rec

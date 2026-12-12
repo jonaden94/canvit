@@ -30,6 +30,7 @@ from typing import Any
 import torch
 
 from canvit.core.backbone import ViTBackbone
+from canvit.core.backbone.recurrence import sample_depth
 from canvit.harness.infra import ddp
 from canvit.harness.infra.checkpoint import save_checkpoint
 from canvit.harness.optim.ema import EMATracker
@@ -170,6 +171,7 @@ def run_training_loop(
     grad_clip: float = 1.0,
     is_dist: bool = False,
     rank: int = 0,
+    seed: int = 0,                   # only read by the variable-depth sampler (same on all ranks)
     task_name: str = "task",
     model_config: dict | None = None,
     metadata: dict | None = None,
@@ -207,6 +209,16 @@ def run_training_loop(
     rec_backbone = (
         _backbone if isinstance(_backbone, ViTBackbone) and _backbone.router is not None
         and any(p.requires_grad for p in _backbone.router.parameters()) else None
+    )
+    # Variable depth (DéjàView): the trunk runs a different number of steps each optimizer
+    # step. Only while it trains: a frozen trunk is always used at its full depth.
+    depth_backbone = (
+        _backbone if isinstance(_backbone, ViTBackbone) and _backbone.recurrence.enabled
+        and _backbone.recurrence.depth_min and spec.train_backbone else None
+    )
+    gate_backbone = (
+        _backbone if isinstance(_backbone, ViTBackbone) and spec.train_backbone
+        and _backbone.time_gates is not None else None
     )
     ema = EMATracker(ema_alpha) if ema_alpha > 0 else None
     last: dict = {}
@@ -285,12 +297,19 @@ def run_training_loop(
         do_viz = bool(viz_every) and run_dir is not None and step % viz_every == 0 \
             and hasattr(task, "render_viz")
         optimizer.zero_grad()
-        result = run_rollout(
-            model=model, images=images, task=bound, selector=selector, bptt=spec.bptt,
-            branches=branches, canvas_grid_size=canvas_grid, amp_ctx=amp_ctx,
-            task_weight=spec.task_weight, collect_viz=do_viz, viz_task=(task if do_viz else None),
-            joint=joint,
-        )
+        step_depth: int | None = None
+        depth_ctx: Any = nullcontext()
+        if depth_backbone is not None:
+            step_depth = sample_depth(depth_backbone.recurrence, depth_backbone.n_blocks,
+                                      seed=seed, step=step)
+            depth_ctx = depth_backbone.at_depth(step_depth)
+        with depth_ctx:  # one depth for the whole rollout: every glimpse and every branch
+            result = run_rollout(
+                model=model, images=images, task=bound, selector=selector, bptt=spec.bptt,
+                branches=branches, canvas_grid_size=canvas_grid, amp_ctx=amp_ctx,
+                task_weight=spec.task_weight, collect_viz=do_viz,
+                viz_task=(task if do_viz else None), joint=joint,
+            )
         rec_terms: dict[str, torch.Tensor] = {}
         if rec_backbone is not None:
             # Same value on every rank (parameter-only), so the AllReduce mean below keeps
@@ -357,9 +376,12 @@ def run_training_loop(
             last[f"grad_norm/{k}"] = v
         for k, v in rec_terms.items():
             last[f"recurrence/aux_{k}"] = float(v)
-        if rec_backbone is not None and is_log:
-            for k, v in rec_backbone.recurrence_stats().items():
+        stats_backbone = rec_backbone or gate_backbone
+        if stats_backbone is not None and is_log:
+            for k, v in stats_backbone.recurrence_stats().items():
                 last[f"recurrence/{k}"] = v
+        if step_depth is not None:
+            last["recurrence/depth"] = step_depth
 
         if result.viz is not None and run_dir is not None:
             try:  # viz is a diagnostic — never let a plotting error kill training

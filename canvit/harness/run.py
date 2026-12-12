@@ -267,7 +267,15 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
                 "compiling .canvit explicitly — a code change, not a flag.")
         log.info("Compiling model (torch.compile)")
         compiled = getattr(model, "compile", None)
-        if callable(compiled):
+        backbone = getattr(model, "backbone", None)
+        rec = getattr(backbone, "recurrence", None)
+        if rec is not None and rec.enabled and rec.depth_min:
+            # Compiling the whole forward would unroll the block loop, i.e. one graph per
+            # depth K; past torch's 8 recompiles the rest silently runs eager. Compiling the
+            # looped modules themselves gives one graph that serves every K.
+            for m in (*backbone.blocks, *model.canvas_read, *model.canvas_write):
+                m.compile()
+        elif callable(compiled):
             compiled()          # nn.Module.compile: patches this module's __call__
         else:
             model = torch.compile(model)  # type: ignore[assignment]
@@ -443,7 +451,7 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
             selector=selector, spec=spec, branches=branches, canvas_grid=canvas_grid, device=device,
             train_batches=train_batches, n_steps=settings.n_steps, start_step=start_step,
             joint=joint, amp_ctx=amp_ctx, grad_clip=settings.grad_clip, is_dist=is_dist, rank=rank,
-            task_name=task.name, model_config=task.model_config(model),
+            seed=settings.seed, task_name=task.name, model_config=task.model_config(model),
             metadata=metadata, log_every=settings.log_every,
             ckpt_dir=ckpt_dir, ckpt_every=settings.ckpt_every, eval_every=settings.eval_every,
             ema_alpha=settings.ema_alpha, log_grad_norms=settings.log_grad_norms,

@@ -556,8 +556,10 @@ class DistillRunTask:
         their historical cadences. Needs the teacher (cached, offline) for val targets.
         Best-effort: a readout, not parity-gated — returns {} if it can't run."""
         import tempfile
+        from functools import partial
         from pathlib import Path
 
+        from canvit.core.backbone.recurrence import eval_depths
         from canvit.core.backbone.vit import NormFeatures
         from canvit.distill.probe import load_probe
         from canvit.distill.validate import validate
@@ -585,10 +587,11 @@ class DistillRunTask:
             if self._probe is None:  # IN1k linear probe on the teacher's features
                 self._probe = load_probe(self.cfg.teacher_name, device)
             with amp:
-                series = validate(
+                run_validate = partial(
+                    validate,
                     exp=exp, step=step, model=model, compute_raw_targets=compute_raw_targets,
                     scene_normalizer=self.scene_norm, cls_normalizer=self.cls_norm,
-                    val_batches=val_loader.batches(), device=device,
+                    device=device,
                     canvas_grid_size=self.cfg.canvas_patch_grid_size,
                     # Teacher-derived, like train/loop.py:308-309 (`scene_size`): the val
                     # scene must tokenize into G x G TEACHER patches, since the teacher
@@ -608,11 +611,30 @@ class DistillRunTask:
                     eval_policy=self.cfg.eval_policy, foveated_scale=fs, joint=joint,
                     override_scale=self.cfg.eval_override_scale,
                     prefix="val", probe=self._probe,
-                    log_curves=(val_count % max(1, self.cfg.curve_every_n_vals) == 0),
-                    log_pca=(val_count % max(1, self.cfg.viz_every_n_vals) == 0),
                     teacher=teacher, log_spatial_stats=self.cfg.log_spatial_stats,
                     teacher_name=self.cfg.teacher_name,
                 )
+                # Variable-depth models: the last-glimpse scores at other depths K, as
+                # `<metric>_K04`. The full depth keeps the plain keys below. fork_rng: each K
+                # must see the same (randomly ordered) glimpses as the full depth, and the
+                # main validation must draw what it would have drawn without this sweep.
+                by_depth: dict[str, float] = {}
+                backbone = model.backbone
+                last_t = self.cfg.n_eval_viewpoints - 1
+                for k in eval_depths(backbone.recurrence, backbone.n_blocks):
+                    with torch.random.fork_rng(), backbone.at_depth(k):
+                        s = run_validate(val_batches=val_loader.batches())
+                    for src, name in (("scene_cos_raw", "scene_cos_raw"),
+                                      ("cls_cos_raw", "cls_cos_raw"),
+                                      (f"in1k_tts_top1_t{last_t}", "in1k_tts_top1")):
+                        if src in s:
+                            by_depth[f"{name}_K{k:02d}"] = s[src]
+                series = run_validate(
+                    val_batches=val_loader.batches(),
+                    log_curves=(val_count % max(1, self.cfg.curve_every_n_vals) == 0),
+                    log_pca=(val_count % max(1, self.cfg.viz_every_n_vals) == 0),
+                )
+                series |= by_depth
             # `val_metric` is kept as an alias of scene_cos_raw_t{last} -- it is the key
             # exp22-exp36 logged and the one the loop's log line reads. The rest of the
             # series now comes back too, so a standalone evaluation sees more than one
