@@ -4,6 +4,7 @@
 # evaluations K ~ Beta(2,1) in [4, 16], so one checkpoint runs at any K of that range.
 #
 #   ARM=vk-tc      variable K + time gates (the paper's full method)         <- main arm
+#   ARM=vk-tc-sl   vk-tc + the loss after every canvas write, not only the last (gamma 0.8)
 #   ARM=vk         variable K, no time gates                                 (ablation)
 #   ARM=vk-tc-srw  vk-tc + ONE looped canvas read / write module             (ablation)
 #
@@ -13,6 +14,8 @@
 #   exp48 bvit  val/scene_cos_raw, val/cls_cos_raw      (its only depth, 12)
 #   exp49       val/scene_cos_raw_K12, val/cls_cos_raw_K12, and _K04 / _K08;
 #               the unsuffixed keys are K=16.
+#   vk-tc-sl    also val/*_exit04 / _exit08 / _exit12 (a K=16 pass read early). Its
+#               train/total_loss is a mix over the writes: compare the two sub-losses instead.
 #
 # DEFAULT = SMOKE: one 2 h job (8192 steps): speed, memory at K=16, NaNs, the K sweep. It
 # does not say which arm is better (warmup is 100k steps). ARRAY=0-24%1 = 204,800 steps, the
@@ -25,7 +28,8 @@
 # NOTHING IS SUBMITTED by writing this file.
 set -euo pipefail
 
-ARM=${ARM:?set ARM=vk-tc|vk|vk-tc-srw}
+ARM=${ARM:?set ARM=vk-tc|vk-tc-sl|vk|vk-tc-srw}
+TRAIN_COMMIT=7d9c6a9   # variable depth + time gates; an arm below may override it
 SEED=${SEED:-0}
 
 # === ESSENTIALS ===
@@ -50,14 +54,15 @@ CFG_NUM_WORKERS=4
 REC_ARGS="--cfg.model.recurrence.enabled --cfg.model.recurrence.depth 16 --cfg.model.recurrence.depth-min 4"
 case "$ARM" in
     vk-tc)     REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond" ;;
+    vk-tc-sl)  REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.step-loss-gamma 0.8"
+               TRAIN_COMMIT=2b6d523 ;;  # adds step_loss_gamma
     vk)        ;;
     vk-tc-srw) REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.model.recurrence.share-canvas-attn" ;;
-    *) echo "unknown ARM=$ARM (vk-tc|vk|vk-tc-srw)" >&2; exit 1 ;;
+    *) echo "unknown ARM=$ARM (vk-tc|vk-tc-sl|vk|vk-tc-srw)" >&2; exit 1 ;;
 esac
 EXTRA_ARGS="--cfg.model.patcher-name uniform $REC_ARGS"
 # =================
 
-TRAIN_COMMIT=7d9c6a9   # adds variable depth + time gates
 FOVI_COMMIT=c399d3b
 # (no PYTORCH_COMMIT: TRAIN_COMMIT pins model + trainer together)
 

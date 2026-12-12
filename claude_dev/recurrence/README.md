@@ -196,3 +196,19 @@ CPU, before the change as well), and the rollout parity digest passes. Not yet r
   `compute_raw_targets`), so autocast stays ON (bf16) after the first validation for the rest
   of the job. In a minimal bf16 test it changed no gradient; on a GPU without bf16 the first
   training step with viz crashes on a dtype mismatch. Fix: give the inner one its own object.
+
+## Loss after every canvas write (`--cfg.step-loss-gamma`), 2026-12-12
+
+Caglar's idea, exp49 `ARM=vk-tc-sl` (pin 2b6d523): DéjàView supervises only z_K, to save decoder
+passes; RAFT supervises every iteration. Here the scene and CLS heads also read the model after
+each earlier canvas write, same targets.
+
+* At the writes, not after every block: the canvas does not change in between.
+* Weighted MEAN with weight 0.8^(writes still to come). At K = 16 the weights are .17 .22 .27
+  .34, at K = 4 it is the plain loss. A sum would make large-K batches ~3x larger.
+* Not implied by variable K: with time gates, block 4 of a 16-step pass is told t = 4/16, so
+  it is not the end of a 4-step pass. Without gates they are identical (tested).
+* Risk: early writes are pulled towards finished predictions, which may cost quality at K = 16.
+  Decide on `scene_cos_raw` / `cls_cos_raw` and `_K04/_K08/_K12` against `vk-tc` at equal steps.
+* `_exitNN` is logged only by this arm's pin. For `vk-tc`, evaluate its checkpoints with this code.
+* Cost: +17 % per step at K = 12 (V100, compiled, batch 32), 21 GB peak at batch 64.
