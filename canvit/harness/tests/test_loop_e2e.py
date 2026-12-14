@@ -118,16 +118,18 @@ def test_loop_adds_revit_aux_loss_when_backbone_trains(tmp_path):
         assert k in logged[-1], k
 
 
-@pytest.mark.parametrize("train_backbone", [True, False])
-def test_loop_varies_depth_only_while_the_backbone_trains(train_backbone, monkeypatch):
-    """Variable depth: the loop draws K per step, EVERY glimpse of the step runs K blocks,
+@pytest.mark.parametrize(("train_backbone", "per_glimpse"), [(True, False), (True, True), (False, True)])
+def test_loop_varies_depth_only_while_the_backbone_trains(train_backbone, per_glimpse, monkeypatch):
+    """Variable depth: the loop draws K per step, EVERY glimpse of the step runs K blocks
+    (``depth_per_glimpse``: every glimpse of every branch its own K),
     and the trunk is back at full depth afterwards. A frozen trunk never leaves full depth."""
     from canvit.core import CanViTConfig
     from canvit.core.backbone import RecurrenceConfig, ViTBackbone
     from canvit.core.backbone.recurrence import sample_depth
     from canvit.core.model.base.config import serialize_canvit_config
 
-    rec = RecurrenceConfig(enabled=True, depth=6, depth_min=2, time_cond=True)
+    rec = RecurrenceConfig(enabled=True, depth=6, depth_min=2, time_cond=True,
+                           depth_per_glimpse=per_glimpse)
     torch.manual_seed(0)
     seg = CanViTForSemanticSegmentation(
         backbone_name="vits16", model_config=serialize_canvit_config(CanViTConfig(recurrence=rec)),
@@ -144,10 +146,13 @@ def test_loop_varies_depth_only_while_the_backbone_trains(train_backbone, monkey
     selector = RandomSelector(is_foveated=False, foveated_scale=FoveatedScaleConfig(), min_viewpoint_scale=0.05)
 
     n_blocks_run = 0
+    run_depths: list[int] = []  # the depth in force at the first block of each glimpse
     orig = ViTBackbone.run_block
 
     def counting(self, *a, **kw):
         nonlocal n_blocks_run
+        if n_blocks_run == sum(run_depths):
+            run_depths.append(self.active_depth)
         n_blocks_run += 1
         return orig(self, *a, **kw)
 
@@ -156,20 +161,23 @@ def test_loop_varies_depth_only_while_the_backbone_trains(train_backbone, monkey
     n_steps, n_glimpses, seed = 5, 2, 7
     run_training_loop(
         task=_StubAdeTask(), model=seg, head=seg.head, optimizer=opt, scheduler=sched,
-        selector=selector, spec=spec, branches=[ViewpointType.FULL], canvas_grid=_G,
+        selector=selector, spec=spec, branches=[ViewpointType.FULL, ViewpointType.RANDOM], canvas_grid=_G,
         device=torch.device("cpu"), train_batches=_batches(), n_steps=n_steps, seed=seed,
         task_name="ade20k", model_config={}, log_every=1,
         on_log=lambda step, m: logged.append(dict(m)),
     )
     if train_backbone:
-        ks = [sample_depth(rec, 6, seed=seed, step=s) for s in range(n_steps)]
-        assert len(set(ks)) > 1  # the seed really exercises several depths
-        assert [m["recurrence/depth"] for m in logged] == ks
+        ks = [[sample_depth(rec, 6, seed=seed, step=s, branch=b, glimpse=t)
+               for b in range(2) for t in range(n_glimpses)] for s in range(n_steps)]
+        assert len({k for step in ks for k in step}) > 1  # the seed really exercises several depths
+        assert any(len(set(step)) > 1 for step in ks) == per_glimpse
+        assert [m["recurrence/depth"] for m in logged] == [sum(step) / len(step) for step in ks]
         assert logged[-1]["recurrence/time_out_maxdev"] > 0  # the gates train
     else:
-        ks = [6] * n_steps
+        ks = [[6] * 2 * n_glimpses] * n_steps
         assert all("recurrence/depth" not in m for m in logged)
-    assert n_blocks_run == n_glimpses * sum(ks)
+    assert run_depths == [k for step in ks for k in step]
+    assert n_blocks_run == sum(run_depths)
     assert seg.canvit.backbone.active_depth == 6
 
 

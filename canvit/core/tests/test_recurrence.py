@@ -260,6 +260,20 @@ def test_sample_depth():
     us = [sample_depth(uni, 16, seed=3, step=s) for s in range(20000)]
     assert set(us) == set(range(4, 17)) and sum(us) / len(us) == pytest.approx(10.0, abs=0.1)
     assert sample_depth(BVIT, 12, seed=0, step=7) == 12  # fixed depth
+    assert sample_depth(VDEPTH, 16, seed=3, step=5, branch=1, glimpse=4) == ks[5]  # one K per rollout
+
+
+def test_sample_depth_per_glimpse():
+    rec = dataclasses.replace(VDEPTH, depth_per_glimpse=True)
+    ks = torch.tensor([[sample_depth(rec, 16, seed=3, step=s, branch=b, glimpse=t)
+                        for b in range(2) for t in range(3)] for s in range(8000)]).float()
+    assert ks.min() == 4 and ks.max() == 16
+    assert ks.mean(0).sub(12).abs().max() < 0.15  # the same distribution for every glimpse
+    corr = torch.corrcoef(ks.T) - torch.eye(6)  # between glimpses and branches: none
+    assert corr.abs().max() < 0.05
+    assert abs(torch.corrcoef(torch.stack([ks[:-1, 0], ks[1:, 0]]))[0, 1]) < 0.05  # between steps
+    with pytest.raises(AssertionError, match="depth_per_glimpse"):
+        RecurrenceConfig(enabled=True, depth_per_glimpse=True)
 
 
 def test_eval_depths():
@@ -273,7 +287,7 @@ def test_config_from_before_variable_depth_loads_as_fixed_depth():
     """exp48's checkpoints carry a recurrence dict without the new fields."""
     d = serialize_canvit_config(CanViTConfig(recurrence=BVIT))
     for f in ("depth_min", "depth_sampler", "time_cond", "time_hidden", "time_freq_dim",
-              "share_canvas_attn"):
+              "share_canvas_attn", "depth_per_glimpse"):
         del d["recurrence"][f]
     assert rebuild_canvit_config(d).recurrence == BVIT
 

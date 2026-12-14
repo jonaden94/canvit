@@ -312,9 +312,10 @@ class ViTBackbone(nn.Module):
     def at_depth(self, depth: int) -> Iterator[None]:
         """Run every forward inside the block with ``depth`` steps instead of ``n_blocks``.
 
-        This is the inference-time compute knob of a variable-depth model. A context manager,
-        not a ``forward`` argument, because the depth must be the same for all glimpses of a
-        rollout and the callers between here and the trainer have no use for it.
+        This is the inference-time compute knob of a variable-depth model; it may differ
+        between the glimpses of a rollout (trained for that with ``depth_per_glimpse``). A
+        context manager, not a ``forward`` argument, because the callers between here and the
+        trainer have no use for it.
         """
         if depth != self.n_blocks:
             rec = self.recurrence

@@ -31,6 +31,8 @@ of the glimpse forward and the backward cadence.
 from __future__ import annotations
 
 import random as _random
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -173,6 +175,7 @@ def run_rollout(
     viz_task: Any = None,
     joint: "JointPolicy | None" = None,
     rng: Any = _random,
+    glimpse_ctx: Callable[[int, int], AbstractContextManager[Any]] | None = None,
 ) -> RolloutResult:
     """Run every branch's rollout and return the total loss (backward already
     called inside, per the TBPTT cadence — no retain_graph). Mirrors the historical
@@ -185,7 +188,13 @@ def run_rollout(
     scales the per-glimpse task loss in the graph; the policy loss is already scaled by
     ``joint.rl_weight`` (== ``policy_weight``). The default 1.0 is byte-exact to the pre-
     weight path (the ``==1.0`` guard makes the parity config hit the identical expression).
+
+    ``glimpse_ctx(branch, t)`` is entered around the forward of glimpse ``t`` of that branch
+    (the trainer sets the backbone depth there, per glimpse). ``None`` = nothing.
     """
+    if glimpse_ctx is None:
+        def glimpse_ctx(branch: int, t: int) -> AbstractContextManager[Any]:
+            return nullcontext()
     n_branches = len(branches)
     assert n_branches >= 1
     assert bptt.chunk_size >= 1
@@ -270,9 +279,10 @@ def run_rollout(
         with amp_ctx:
             vp0_named = sel.select(vp_type=t0_type, ctx=ctx, t=0, batch_size=B, device=device, state=state_init)
             vp0 = _to_vp(vp0_named)
-            gout = task.forward_glimpse(
-                model=model, images=images, state=state_init, viewpoint=vp0, backbone_no_grad=backbone_no_grad,
-            )
+            with glimpse_ctx(branch_idx, 0):
+                gout = task.forward_glimpse(
+                    model=model, images=images, state=state_init, viewpoint=vp0, backbone_no_grad=backbone_no_grad,
+                )
             L = task.step_loss(gout.readout)
         _viz_capture(branch_idx, gout, vp0_named, vp0, L)
         _acc(L)
@@ -310,9 +320,10 @@ def run_rollout(
             )
             vp = _to_vp(vp_named)
             with amp_ctx:
-                gout = task.forward_glimpse(
-                    model=model, images=images, state=state, viewpoint=vp, backbone_no_grad=backbone_no_grad,
-                )
+                with glimpse_ctx(branch_idx, t):
+                    gout = task.forward_glimpse(
+                        model=model, images=images, state=state, viewpoint=vp, backbone_no_grad=backbone_no_grad,
+                    )
                 L = task.step_loss(gout.readout)
 
             chunk_loss = chunk_loss + _tw_loss(L)

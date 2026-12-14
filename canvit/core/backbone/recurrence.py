@@ -83,12 +83,16 @@ class RecurrenceConfig:
     depth_min: int = 0
     """Variable depth (DéjàView Sec. 3.4): while the backbone trains, each optimizer step
     draws ``K`` in ``[depth_min, depth]``, one ``K`` for the whole rollout (every glimpse,
-    every branch, every rank). 0 = fixed depth. Evaluation uses ``depth`` unless told
+    every branch, every rank) unless ``depth_per_glimpse``. 0 = fixed depth. Evaluation uses ``depth`` unless told
     otherwise. Needs ``n_templates=1``, ``n_experts=1`` and ``step_embed=False``."""
     depth_sampler: Literal["beta21", "uniform"] = "beta21"
     """``beta21``: K ~ Beta(2, 1) scaled into the range and rounded, the paper's choice; it
     favours large K (mean ``depth_min + 2/3 * (depth - depth_min)``). ``uniform``: all K
     equally often, better at the smallest K and worse at the largest (paper Table 11)."""
+    depth_per_glimpse: bool = False
+    """Variable depth only: draw a new, independent ``K`` for every glimpse (and branch)
+    instead of one per rollout, so the model is trained on mixed schedules such as 8, 8, 16,
+    16. Same distribution per glimpse, so the mean cost is unchanged."""
     time_cond: bool = False
     """DéjàView time gates (Eq. 2): channel scales on the attention branch, the MLP branch
     and the block output, computed from the step's time interval. Identity at init."""
@@ -108,6 +112,7 @@ class RecurrenceConfig:
         assert self.router_hidden >= 1
         assert self.time_hidden >= 1 and self.time_freq_dim % 2 == 0
         assert self.depth_min >= 0, f"depth_min must be >= 0, got {self.depth_min}"
+        assert self.depth_min or not self.depth_per_glimpse, "depth_per_glimpse needs depth_min > 0"
         assert not self.depth_min or self.depth_agnostic, (
             "variable depth (depth_min > 0) needs n_templates=1, n_experts=1 and step_embed=False: "
             "the others tie parameters to a fixed step index"
@@ -119,15 +124,21 @@ class RecurrenceConfig:
         return self.n_templates == 1 and self.n_experts == 1 and not self.step_embed
 
 
-def sample_depth(rec: RecurrenceConfig, depth: int, *, seed: int, step: int) -> int:
+def sample_depth(
+    rec: RecurrenceConfig, depth: int, *, seed: int, step: int, branch: int = 0, glimpse: int = 0,
+) -> int:
     """``K`` for optimizer step ``step``; ``depth`` (the largest) when depth is fixed.
+    ``branch`` and ``glimpse`` matter only with ``depth_per_glimpse``.
 
-    A function of ``(seed, step)`` only: every DDP rank and every resumed SLURM job draws the
+    A function of the arguments only: every DDP rank and every resumed SLURM job draws the
     same ``K`` without communication, and no global RNG is consumed.
     """
     if not rec.depth_min:
         return depth
-    rng = random.Random(seed * 1_000_003 + step)
+    if rec.depth_per_glimpse:  # a string seed is hashed (sha512), so neighbours are independent
+        rng = random.Random(f"{seed}/{step}/{branch}/{glimpse}")
+    else:
+        rng = random.Random(seed * 1_000_003 + step)
     if rec.depth_sampler == "uniform":
         return rng.randint(rec.depth_min, depth)
     return round(rec.depth_min + rng.betavariate(2.0, 1.0) * (depth - rec.depth_min))

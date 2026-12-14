@@ -211,7 +211,7 @@ def run_training_loop(
         and any(p.requires_grad for p in _backbone.router.parameters()) else None
     )
     # Variable depth (DéjàView): the trunk runs a different number of steps each optimizer
-    # step. Only while it trains: a frozen trunk is always used at its full depth.
+    # step, or each glimpse (depth_per_glimpse). Only while it trains: a frozen trunk is always used at its full depth.
     depth_backbone = (
         _backbone if isinstance(_backbone, ViTBackbone) and _backbone.recurrence.enabled
         and _backbone.recurrence.depth_min and spec.train_backbone else None
@@ -297,19 +297,22 @@ def run_training_loop(
         do_viz = bool(viz_every) and run_dir is not None and step % viz_every == 0 \
             and hasattr(task, "render_viz")
         optimizer.zero_grad()
-        step_depth: int | None = None
-        depth_ctx: Any = nullcontext()
-        if depth_backbone is not None:
-            step_depth = sample_depth(depth_backbone.recurrence, depth_backbone.n_blocks,
-                                      seed=seed, step=step)
-            depth_ctx = depth_backbone.at_depth(step_depth)
-        with depth_ctx:  # one depth for the whole rollout: every glimpse and every branch
-            result = run_rollout(
-                model=model, images=images, task=bound, selector=selector, bptt=spec.bptt,
-                branches=branches, canvas_grid_size=canvas_grid, amp_ctx=amp_ctx,
-                task_weight=spec.task_weight, collect_viz=do_viz,
-                viz_task=(task if do_viz else None), joint=joint,
-            )
+        depths: list[int] = []  # K of every glimpse of this step, all branches
+
+        def glimpse_depth(branch: int, t: int, step: int = step, depths: list[int] = depths) -> Any:
+            # Without depth_per_glimpse, sample_depth ignores branch and t: one K per rollout.
+            assert depth_backbone is not None
+            depths.append(sample_depth(depth_backbone.recurrence, depth_backbone.n_blocks,
+                                       seed=seed, step=step, branch=branch, glimpse=t))
+            return depth_backbone.at_depth(depths[-1])
+
+        result = run_rollout(
+            model=model, images=images, task=bound, selector=selector, bptt=spec.bptt,
+            branches=branches, canvas_grid_size=canvas_grid, amp_ctx=amp_ctx,
+            task_weight=spec.task_weight, collect_viz=do_viz,
+            viz_task=(task if do_viz else None), joint=joint,
+            glimpse_ctx=glimpse_depth if depth_backbone is not None else None,
+        )
         rec_terms: dict[str, torch.Tensor] = {}
         if rec_backbone is not None:
             # Same value on every rank (parameter-only), so the AllReduce mean below keeps
@@ -380,8 +383,8 @@ def run_training_loop(
         if stats_backbone is not None and is_log:
             for k, v in stats_backbone.recurrence_stats().items():
                 last[f"recurrence/{k}"] = v
-        if step_depth is not None:
-            last["recurrence/depth"] = step_depth
+        if depths:
+            last["recurrence/depth"] = sum(depths) / len(depths)
 
         if result.viz is not None and run_dir is not None:
             try:  # viz is a diagnostic — never let a plotting error kill training
