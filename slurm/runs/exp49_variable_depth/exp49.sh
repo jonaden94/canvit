@@ -5,6 +5,8 @@
 #
 #   ARM=vk-tc      variable K + time gates (the paper's full method)         <- main arm
 #   ARM=vk-tc-sl   vk-tc + the loss after every canvas write, not only the last (gamma 0.8)
+#   ARM=vk-tc-pg     vk-tc    + a new K for every GLIMPSE (mixed schedules such as 8,8,16,16)
+#   ARM=vk-tc-pg-sl  vk-tc-sl + a new K for every glimpse
 #   ARM=vk         variable K, no time gates                                 (ablation)
 #   ARM=vk-tc-srw  vk-tc + ONE looped canvas read / write module             (ablation)
 #
@@ -28,7 +30,7 @@
 # NOTHING IS SUBMITTED by writing this file.
 set -euo pipefail
 
-ARM=${ARM:?set ARM=vk-tc|vk-tc-sl|vk|vk-tc-srw}
+ARM=${ARM:?set ARM=vk-tc|vk-tc-sl|vk-tc-pg|vk-tc-pg-sl|vk|vk-tc-srw}
 TRAIN_COMMIT=7d9c6a9   # variable depth + time gates; an arm below may override it
 SEED=${SEED:-0}
 
@@ -56,9 +58,15 @@ case "$ARM" in
     vk-tc)     REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond" ;;
     vk-tc-sl)  REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.step-loss-gamma 0.8"
                TRAIN_COMMIT=2b6d523 ;;  # adds step_loss_gamma
+    vk-tc-pg)  REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.model.recurrence.depth-per-glimpse"
+               TRAIN_COMMIT=caaa952 ;;  # adds depth_per_glimpse
+    vk-tc-pg-sl)
+               REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.model.recurrence.depth-per-glimpse"
+               REC_ARGS="$REC_ARGS --cfg.step-loss-gamma 0.8"
+               TRAIN_COMMIT=caaa952 ;;
     vk)        ;;
     vk-tc-srw) REC_ARGS="$REC_ARGS --cfg.model.recurrence.time-cond --cfg.model.recurrence.share-canvas-attn" ;;
-    *) echo "unknown ARM=$ARM (vk-tc|vk-tc-sl|vk|vk-tc-srw)" >&2; exit 1 ;;
+    *) echo "unknown ARM=$ARM (vk-tc|vk-tc-sl|vk-tc-pg|vk-tc-pg-sl|vk|vk-tc-srw)" >&2; exit 1 ;;
 esac
 EXTRA_ARGS="--cfg.model.patcher-name uniform $REC_ARGS"
 # =================

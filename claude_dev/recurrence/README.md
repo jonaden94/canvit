@@ -162,7 +162,7 @@ val top-1 of the final weights; one seed, so differences below ~0.5 are not esta
 
 * K is drawn once per OPTIMIZER STEP (`sample_depth`, from `(seed, step)`), and holds for the
   whole rollout: every glimpse, every branch, every rank. The paper has one forward per step,
-  so it has no such choice. K per glimpse is a different experiment.
+  so it has no such choice. K per glimpse: `depth_per_glimpse`, see the last section.
 * Loss only on the result of the last block, as in the paper: no change, CanViT's losses
   already read the canvas and CLS after the full glimpse.
 * Time gates act on the trunk block only (attention branch, MLP branch, output), zero-init.
@@ -212,3 +212,37 @@ each earlier canvas write, same targets.
   Decide on `scene_cos_raw` / `cls_cos_raw` and `_K04/_K08/_K12` against `vk-tc` at equal steps.
 * `_exitNN` is logged only by this arm's pin. For `vk-tc`, evaluate its checkpoints with this code.
 * Cost: +17 % per step at K = 12 (V100, compiled, batch 32), 21 GB peak at batch 64.
+
+## A depth for every glimpse (`depth_per_glimpse`), 2026-12-14
+
+Goal (caglar): how to spend a compute budget over glimpses and depth, e.g. 8,8,16,16 vs
+12 x 4 vs 16 x 4 vs 8 x 5. `vk-tc` and `vk-tc-sl` draw one K per rollout, so they never train on
+a mixed schedule. exp49 is now a 2 x 2 (seed 0, from scratch, pin caaa952 for the new arms):
+
+| | loss after the last block | loss after every canvas write |
+|---|---|---|
+| one K per rollout | `vk-tc` | `vk-tc-sl` |
+| one K per glimpse | `vk-tc-pg` | `vk-tc-pg-sl` |
+
+Fixed-depth control: exp48 bViT, K = 12, without time gates. There is no fixed K = 16 run.
+
+Pilot on the per-rollout models, 2048 IN1k val images, coarse-to-fine glimpses, cls_cos of the
+last glimpse (schedules are paired on the same images and glimpses; one seed, unfinished runs):
+
+| schedule | blocks | vk-tc 188k | vk-tc-sl 188k | vk-tc 279k | top-1 279k |
+|---|---:|---:|---:|---:|---:|
+| 12 x 4 | 48 | .571 | .564 | .616 | 52.2 |
+| 16,8,8,16 | 48 | .572 | .567 | .618 | 51.5 |
+| 16 x 3 | 48 | .568 | .561 | .614 | 51.6 |
+| 8,8,16,16 | 48 | .564 | .564 | .610 | 51.6 |
+| 16,16,8,8 | 48 | .550 | .558 | .594 | 48.9 |
+| 8 x 6 | 48 | .546 | .558 | .591 | 47.6 |
+| 8 x 5 | 40 | .548 | .559 | .591 | 48.5 |
+| 12 x 5 | 60 | .577 | .570 | .623 | 52.7 |
+| 16 x 4 | 64 | .578 | .568 | .623 | 52.5 |
+
+* Cost is close to proportional to the total number of blocks (V100, batch 32: ~3 ms + 3 ms per
+  block), so compare at equal totals.
+* With coarse-to-fine, glimpse 5 is the last quadrant: 4 vs 5 glimpses also differs in coverage.
+* Validation logs uniform schedules only. Run mixed ones on the saved checkpoints with
+  `with model.backbone.at_depth(K):` around each glimpse.
