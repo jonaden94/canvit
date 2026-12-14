@@ -114,7 +114,7 @@ def test_prompt_search_trains_and_validates(share):
     assert torch.isfinite(torch.tensor(last["total_loss"]))
     types = ["text"] if share == 0 else ["visual"] if share == 1 else ["text", "visual"]
     assert task._eval_prompt_types() == types
-    assert task.best_metric == "found_cell_mean_policy"
+    assert task.best_metric == "found_cell_t2_policy"  # row 35: the last glimpse (n_timesteps 3)
 
 
 def test_val_keys_per_prompt_type_and_band(tmp_path):
@@ -760,7 +760,7 @@ def test_cs18_val_keys_policy_only_and_switch(tmp_path):
     COCO-Search18 pass, learned policy only, keys cs18/...; the release keys (and best_metric) are those of a run
     without it; off with the switch, and without a learned policy."""
     import json
-    cfg = replace(_cfg(visual_share=0.5), eval_policies=("policy", "random"))
+    cfg = replace(_cfg(visual_share=0.5), eval_policies=("policy", "random"), cs18_val_part="valid")
     assert cfg.eval_cs18
     task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
     model, head = task.build_model(torch.device("cpu"))
@@ -813,7 +813,7 @@ def test_cs18_val_reads_the_real_coco_loader(fake_cs18, fake_vp_release):  # noq
     """The pass's loader is harness.evaluate's COCO-Search18 val loader from the run's (release) config: valid
     pairs, category names as text, the release's vp_test prompts; built once and kept."""
     root, _ = fake_cs18
-    cfg = replace(_cfg(visual_share=0.5), data_root=root, release_dir=fake_vp_release)
+    cfg = replace(_cfg(visual_share=0.5), data_root=root, release_dir=fake_vp_release, cs18_val_part="valid")
     task = _TinyPromptTask(cfg, rl=_rl(reward="fractional"))
     loader = SearchRunTask._cs18_val_loader(task)
     assert SearchRunTask._cs18_val_loader(task) is loader
@@ -1009,7 +1009,7 @@ def test_cosine_centre_off_is_unchanged_and_visual_touches_only_picture_rows(tmp
         assert torch.allclose(c, torch.nn.functional.cosine_similarity(s, r[:, None], dim=-1))
         model.cosine_centre = "none"
     _, _, on = val("visual", tmp_path / "on")
-    text = [k for k in off if k.startswith("text/") or k.startswith("cs18/text/")]
+    text = [k for k in off if k.startswith("text/") or k.startswith("cs18sel/text/")]
     assert text and all(off[k] == on[k] or (off[k] != off[k] and on[k] != on[k]) for k in text)  # nan == nan
     vis = [k for k in off if k.startswith("visual/") and ("loss" in k or "auc" in k)]
     assert any(off[k] != on[k] for k in vis), "centring the picture rows changed nothing"
@@ -1146,3 +1146,37 @@ def test_the_checkpoint_records_the_centring_and_a_mismatch_warns(monkeypatch, c
         mc["prompt_kw"]["cosine_centre"] = "none"
         SearchRunTask._build_prompt_model(task, torch.device("cpu"), mc)
         assert "trained with --cfg.prompt.cosine-centre none" in caplog.text
+
+
+def test_row35_best_metric_and_select_metrics(tmp_path):
+    """Row 35: best.pt by found_cell at the last glimpse (old: the mean over t1..), and the zero-shot checkpoints
+    select*.pt by the selection-set found_cell at the last glimpse (mean and per type), each storing that step's
+    selection-set thresholds; every named key is one the evaluation returns."""
+    task = _TinyPromptTask(replace(_cfg(visual_share=0.5), eval_policies=("policy",)), rl=_rl(reward="fractional"))
+    model, head = task.build_model(torch.device("cpu"))
+    joint = task.build_policy(model, device=torch.device("cpu"), canvas_grid=G,
+                              generator=torch.Generator().manual_seed(0))
+    assert task.best_metric == "found_cell_t2_policy"
+    sel = task.select_metrics
+    assert {k: v[0] for k, v in sel.items()} == {"select": "cs18sel/found_cell_t2_policy",
+                                                  "select_text": "cs18sel/text/found_cell_t2_policy",
+                                                  "select_visual": "cs18sel/visual/found_cell_t2_policy"}
+    assert sel["select_text"][1] == ("cs18sel/text/presence_thr_t2_policy", "cs18sel/text/presence_thr_cos_t2_policy")
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=torch.device("cpu"),
+                        step=0, joint=joint, run_dir=tmp_path)
+    assert task.best_metric in out and all(m in out for m, _ in sel.values())
+    assert all(k in out for k in sel["select"][1] if "_cos" not in k)  # no cosine score in this config
+    assert out["cs18sel/found_cell_t2_policy"] == pytest.approx((out["cs18sel/text/found_cell_t2_policy"]
+                                                                 + out["cs18sel/visual/found_cell_t2_policy"]) / 2)
+    # old criterion, a single prompt type, the valid part, no policy
+    old = _TinyPromptTask(replace(task.cfg, best_criterion="found_cell_mean"), rl=_rl())
+    old._joint = task._joint
+    assert old.best_metric == "found_cell_mean_policy"
+    one = _TinyPromptTask(replace(task.cfg, prompt=replace(task.cfg.prompt, visual_share=0.0,
+                                                           best_prompt_type="text")), rl=_rl())
+    one._joint = task._joint
+    assert list(one.select_metrics) == ["select"] and one.best_metric == "text/found_cell_t2_policy"
+    valid = _TinyPromptTask(replace(task.cfg, cs18_val_part="valid"), rl=_rl())
+    valid._joint = task._joint
+    assert valid.select_metrics == {}
+    assert _TinyPromptTask(task.cfg, rl=_rl()).select_metrics == {}  # no learned policy: no COCO-Search18 pass

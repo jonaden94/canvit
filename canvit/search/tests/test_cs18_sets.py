@@ -85,12 +85,12 @@ def _evaluator(cfg):
 
 def test_cs18_val_part_select_prefix(tmp_path):
     """--cfg.cs18-val-part select: the in-training COCO-Search18 pass goes under cs18sel/ (same values: the tiny task
-    serves one synthetic loader for both), the default keeps cs18/."""
+    serves one synthetic loader for both), the default since row 35; valid keeps cs18/."""
     cfg = replace(_cfg(visual_share=0.5), eval_policies=("policy",))
-    assert cfg.cs18_val_part == "valid"
+    assert cfg.cs18_val_part == "select"
     ev = _evaluator(cfg)
-    a = ev(cfg, tmp_path / "a")
-    b = ev(replace(cfg, cs18_val_part="select"), tmp_path / "b")
+    a = ev(replace(cfg, cs18_val_part="valid"), tmp_path / "a")
+    b = ev(cfg, tmp_path / "b")
     assert any(k.startswith("cs18/") for k in a) and not any(k.startswith("cs18sel/") for k in a)
     assert not any(k.startswith("cs18/") for k in b)
     assert {k.replace("cs18/", "cs18sel/", 1): v for k, v in a.items()} == b

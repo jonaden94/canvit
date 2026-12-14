@@ -205,6 +205,8 @@ def run_training_loop(
     signal_checkpoint: bool = True,  # honor SIGUSR1 -> checkpoint (handler in run())
     best_metric: str | None = None,  # eval key to MAXIMIZE -> writes ckpt_dir/best.pt
     best_init: dict | None = None,   # a resumed run's best so far ({"metric", "value", "step"})
+    selects: dict[str, tuple[str, tuple[str, ...]]] | None = None,  # more kept bests: stem -> (metric, keys stored)
+    selects_init: dict | None = None,  # a resumed run's ``selects`` so far ({stem: {"metric", "value", "step", "keep"}})
     validated_step: int | None = None,  # the previous job already validated these weights (read_last_val)
     ckpt_at_eval: bool = False,      # checkpoint the validated weights at every mid-job validation
     keep_ckpts: int = 0,             # keep only the newest N step-*.pt (0 => all); best.pt is separate
@@ -231,6 +233,8 @@ def run_training_loop(
         # comparing against it (see _track_best) instead of starting over.
         extra = ({"best": {"metric": best_metric, "value": best_so_far, "step": best_step}}
                  if best_metric and best_so_far is not None else None)
+        if sel_state:
+            extra = {**(extra or {}), "selects": sel_state}
         save_checkpoint(
             path, model=model, optimizer=optimizer, scheduler=scheduler,
             step=step, task_name=task_name, spec=spec, model_config=model_config,
@@ -264,6 +268,23 @@ def run_training_loop(
     if best_init and best_metric and best_init.get("metric") == best_metric:
         best_so_far, best_step = float(best_init["value"]), best_init.get("step")
         log.info("resumed best so far: %s=%.4f (step %s)", best_metric, best_so_far, best_step)
+    # More kept bests (search row 35: the zero-shot checkpoints select*.pt, chosen on COCO-Search18's selection set),
+    # each like best.pt: over the whole run, written to <stem>.pt, with the values of `keep` at its step stored next
+    # to it (e.g. that step's presence thresholds). A stored best whose metric differs starts over.
+    sel_state: dict[str, dict] = {k: dict(v) for k, v in (selects_init or {}).items()
+                                  if k in (selects or {}) and v.get("metric") == selects[k][0]}
+
+    def _track_selects(step: int, metrics: dict) -> None:
+        for stem, (metric, keep) in (selects or {}).items():
+            if metric not in metrics:
+                continue
+            value, cur = metrics[metric], sel_state.get(stem)
+            if cur is None or value > cur["value"]:
+                sel_state[stem] = {"metric": metric, "value": value, "step": step,
+                                   "keep": {k: metrics[k] for k in keep if k in metrics}}
+                if ckpt_dir is not None:
+                    _write_ckpt(ckpt_dir / f"{stem}.pt", step, update_latest=False)
+                    log.info("step %d  new best %s=%.4f -> %s.pt", step, metric, value, stem)
 
     def _track_best(step: int, metrics: dict) -> None:
         nonlocal best_so_far, best_step
@@ -281,13 +302,17 @@ def run_training_loop(
         if on_best is not None:
             on_best(step, best_metric, best_so_far)
 
+    def _track(step: int, metrics: dict) -> None:
+        _track_best(step, metrics)
+        _track_selects(step, metrics)
+
     def _record_val(step: int) -> None:
         # last_val.json: these weights are validated (the next job resumed at `step` skips
         # its start validation) and the run's best so far, which includes this validation.
         if ckpt_dir is not None and rank == 0:
             best = ({"metric": best_metric, "value": best_so_far, "step": best_step}
                     if best_metric and best_so_far is not None else None)
-            write_last_val(ckpt_dir, step=step, best=best)
+            write_last_val(ckpt_dir, step=step, best=best, selects=sel_state or None)
 
     t_data_total = t_gpu_total = 0.0
 
@@ -313,7 +338,7 @@ def run_training_loop(
         already = step == start_step and validated_step == start_step
         if on_eval is not None and eval_every and step % eval_every == 0 and not already:
             last["eval"] = on_eval(step)
-            _track_best(step, last["eval"])
+            _track(step, last["eval"])
             if ckpt_at_eval and step != start_step:
                 # Resumable checkpoint of exactly the weights just validated (before update
                 # `step`): a job killed later resumes here and loses at most one interval.
@@ -431,7 +456,7 @@ def run_training_loop(
     # all ranks take the same branch.
     if on_eval is not None and eval_every and (n_steps > 0 or validated_step != end):
         last["eval"] = on_eval(end)
-        _track_best(end, last["eval"])
+        _track(end, last["eval"])
         _record_val(end)
     return last
 
@@ -453,12 +478,14 @@ def prune_step_ckpts(ckpt_dir: Path, *, keep: int) -> list[Path]:
     return gone
 
 
-def write_last_val(ckpt_dir: Path, *, step: int, best: dict | None) -> None:
+def write_last_val(ckpt_dir: Path, *, step: int, best: dict | None, selects: dict | None = None) -> None:
     """Record that the weights after ``step`` updates were validated (and the run's best
-    so far, which includes that validation). Atomic: written to a temp file, then renamed."""
+    so far, which includes that validation; ``selects``: the more kept bests, if any).
+    Atomic: written to a temp file, then renamed."""
     path = Path(ckpt_dir) / LAST_VAL_FILE
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"step": int(step), "best": best}))
+    rec = {"step": int(step), "best": best} | ({"selects": selects} if selects else {})
+    tmp.write_text(json.dumps(rec))
     os.replace(tmp, path)
 
 

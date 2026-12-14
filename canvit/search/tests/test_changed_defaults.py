@@ -114,3 +114,19 @@ def test_row34_default_release_is_basic_v6_and_old_runs_keep_basic_v5():
     typed = PROMPT + ["--cfg.release-dir", v6]
     cmd, drift = cli.command_from_run_config(_record(typed))
     assert str(cmd.cfg.release_dir) == v6 and drift == []
+
+
+def test_row35_new_runs_select_on_the_selection_set_and_old_runs_keep_theirs():
+    cmd = tyro.cli(cli.Command, args=PROMPT)
+    assert cmd.cfg.cs18_val_part == "select" and cmd.cfg.best_criterion == "found_cell_last"
+    # a record from before the fields existed (or with the old defaults): rebuilt with the old values
+    cmd, drift = cli.command_from_run_config(_record(PROMPT, cfg__cs18_val_part=None, cfg__best_criterion=None))
+    assert (cmd.cfg.cs18_val_part, cmd.cfg.best_criterion) == ("valid", "found_cell_mean")
+    assert drift == ["cfg.best_criterion", "cfg.cs18_val_part"]
+    cmd, drift = cli.command_from_run_config(_record(PROMPT, cfg__cs18_val_part="valid",
+                                                     cfg__best_criterion="found_cell_mean"))
+    assert (cmd.cfg.cs18_val_part, cmd.cfg.best_criterion) == ("valid", "found_cell_mean") and drift == []
+    # row 34's seed runs typed select (and recorded found_cell_mean): kept
+    cmd, drift = cli.command_from_run_config(_record(PROMPT + ["--cfg.cs18-val-part", "select"],
+                                                     cfg__best_criterion=None))
+    assert (cmd.cfg.cs18_val_part, cmd.cfg.best_criterion) == ("select", "found_cell_mean")

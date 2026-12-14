@@ -738,6 +738,9 @@ def run(*, task: RunTask, spec: TrainSpec, settings: RunSettings) -> dict:
             # a run forked by resume_from starts its own best (the source run's is not this run's)
             best_init=None if forked else ((last_val or {}).get("best")
                                            or ((prior_ckpt or {}).get("extra") or {}).get("best")),
+            selects=getattr(task, "select_metrics", None),
+            selects_init=None if forked else ((last_val or {}).get("selects")
+                                              or ((prior_ckpt or {}).get("extra") or {}).get("selects")),
             validated_step=last_val["step"] if last_val is not None else None,
             on_log=on_log, on_eval=(on_eval if settings.eval_every else None),
             on_best=on_best,

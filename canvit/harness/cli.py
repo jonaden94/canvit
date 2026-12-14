@@ -581,6 +581,10 @@ CHANGED_DEFAULTS: dict[str, dict[str, Any]] = {
         "rl.reward": "terminal", "rl.reward_center": "batch_mean", "rl.reward_scale": "batch_std",
         # row 34 (Jonathan 2026-12-14): the default release basic-v5 -> basic-v6 (hard negatives)
         "cfg.release_dir": "/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v5",
+        # row 35 (Jonathan 2026-12-14): in-training COCO-Search18 val on the selection set (zero-shot checkpoints
+        # select*.pt), best.pt by found_cell at the last glimpse
+        "cfg.cs18_val_part": "valid",
+        "cfg.best_criterion": "found_cell_mean",
     },
 }
 

@@ -63,7 +63,7 @@ def test_joint_search_trains_end_to_end(fake_cs18, embedding):
     # the policy actually trained: its FiLM generators left their zero init
     gen = task._joint.scorer.film_in.gen.net[-1].weight
     assert gen.abs().sum() > 0
-    assert task.best_metric == "found_cell_mean_policy"  # class-cued too since audit D2 (2026-12-11)
+    assert task.best_metric == "found_cell_t2_policy"  # class-cued too (audit D2); the last glimpse since row 35
 
 
 def test_evaluate_reports_all_policies(fake_cs18):
@@ -435,7 +435,7 @@ def test_resumed_search_run_keeps_the_runs_best_checkpoint(fake_cs18, tmp_path, 
 
     def fake_eval(self, **kw):
         evals.append(kw["step"])
-        return {"found_cell_mean_policy": scores[kw["step"]]}  # the best metric (audit D2)
+        return {self.best_metric: scores[kw["step"]]}
     monkeypatch.setattr(SearchRunTask, "evaluate", fake_eval)
 
     def chunk(n):
@@ -486,7 +486,7 @@ def test_search_run_stops_at_max_steps_and_a_spare_array_task_does_nothing(fake_
 
     def fake_eval(self, **kw):
         evals.append(kw["step"])
-        return {"found_cell_mean_policy": 0.1 * kw["step"]}  # the best metric (audit D2)
+        return {self.best_metric: 0.1 * kw["step"]}
     monkeypatch.setattr(SearchRunTask, "evaluate", fake_eval)
 
     def chunk():
@@ -643,3 +643,60 @@ def test_class_random_train_length_draws_like_prompt_search(fake_cs18):
     assert not hasattr(off.bind(batch, torch.device("cpu"), model=model, head=head), "rollout_length")
     last = _run(on, n_steps=3)
     assert torch.isfinite(torch.tensor(last["total_loss"]))
+
+
+def test_row35_select_checkpoints_are_kept_over_the_run(fake_cs18, tmp_path, monkeypatch):
+    """Through harness.run (row 35): each select*.pt is the run's best of its metric, carries the stored keys of its
+    step (in the checkpoint and last_val.json), survives a resumed chunk that validates worse, and is never pruned;
+    best.pt and latest.pt behave as before."""
+    from canvit.harness.infra.checkpoint import load_checkpoint
+    from canvit.harness.loop import read_last_val
+    root, _ = fake_cs18
+    sel = {"select": ("cs18sel/found_cell_t2_policy", ("cs18sel/text/presence_thr_t2_policy",)),
+           "select_text": ("cs18sel/text/found_cell_t2_policy", ("cs18sel/text/presence_thr_t2_policy", "absent"))}
+    monkeypatch.setattr(SearchRunTask, "select_metrics", property(lambda self: sel))
+    own = {0: .1, 1: .2, 2: .3, 3: .4, 4: .5}      # in domain: rises (best.pt = the last)
+    mean = {0: .5, 1: .9, 2: .6, 3: .7, 4: .8}      # selection set: peaks at 1
+    text = {0: .5, 1: .6, 2: .6, 3: .95, 4: .1}     # text: peaks at 3 (in chunk 2)
+
+    def fake_eval(self, **kw):
+        s = kw["step"]
+        return {self.best_metric: own[s], "cs18sel/found_cell_t2_policy": mean[s],
+                "cs18sel/text/found_cell_t2_policy": text[s], "cs18sel/text/presence_thr_t2_policy": 10.0 + s}
+    monkeypatch.setattr(SearchRunTask, "evaluate", fake_eval)
+
+    def chunk():
+        task = _TinyTask(_cfg(root), rl=_rl())
+        s = RunSettings(n_steps=2, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu",
+                        tracker="none", ckpt_dir=tmp_path, resume=True, ckpt_at_eval=True, keep_ckpts=1)
+        run(task=task, spec=task.default_spec(), settings=s)
+    chunk()                                         # 0, 1 + end 2
+    assert load_checkpoint(tmp_path / "select.pt", "cpu")["step"] == 1
+    assert load_checkpoint(tmp_path / "select_text.pt", "cpu")["step"] == 1  # first of the tie .6/.6
+    chunk()                                         # resumed at 2 (validated): 3 + end 4
+    ck = {p: load_checkpoint(tmp_path / f"{p}.pt", "cpu") for p in ("select", "select_text", "best", "latest")}
+    assert (ck["select"]["step"], ck["select_text"]["step"], ck["best"]["step"], ck["latest"]["step"]) == (1, 3, 4, 4)
+    rec = read_last_val(tmp_path)["selects"]
+    assert rec["select"] == {"metric": "cs18sel/found_cell_t2_policy", "value": .9, "step": 1,
+                             "keep": {"cs18sel/text/presence_thr_t2_policy": 11.0}}
+    assert rec["select_text"]["step"] == 3 and rec["select_text"]["keep"] == {"cs18sel/text/presence_thr_t2_policy": 13.0}
+    assert ck["select_text"]["extra"]["selects"]["select_text"]["step"] == 3   # stored with the checkpoint itself
+    assert sorted(p.name for p in tmp_path.glob("*.pt")) == ["best.pt", "latest.pt", "select.pt", "select_text.pt",
+                                                             "step-4.pt"]
+
+
+def test_row35_no_selects_leaves_last_val_as_before(fake_cs18, tmp_path, monkeypatch):
+    """A run without select metrics (class-cued, or the valid part) writes last_val.json and checkpoint extras exactly
+    as before row 35 (no 'selects' key) and no select*.pt."""
+    from canvit.harness.infra.checkpoint import load_checkpoint
+    root, _ = fake_cs18
+    monkeypatch.setattr(SearchRunTask, "evaluate", lambda self, **kw: {self.best_metric: 0.5})
+    task = _TinyTask(_cfg(root), rl=_rl())
+    assert task.select_metrics == {}
+    s = RunSettings(n_steps=1, eval_every=1, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu",
+                    tracker="none", ckpt_dir=tmp_path, resume=True)
+    run(task=task, spec=task.default_spec(), settings=s)
+    import json
+    assert set(json.loads((tmp_path / "last_val.json").read_text())) == {"step", "best"}
+    assert "selects" not in load_checkpoint(tmp_path / "latest.pt", "cpu")["extra"]
+    assert not list(tmp_path.glob("select*.pt"))

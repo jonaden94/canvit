@@ -359,10 +359,16 @@ class SearchConfig:
     ``presence_acc_thr[_cos]_t<T-1>_<policy>`` (accuracy of "present iff score > threshold"; the head's score is
     its logit). Every eval also logs ``presence_thr[_cos]`` / ``presence_acc_best[_cos]`` (best-accuracy threshold
     and its accuracy). Empty: nothing added."""
-    cs18_val_part: Literal["valid", "select"] = "valid"
-    """``eval_cs18``'s pairs (row 33, Jonathan 2026-12-14). ``valid``: split1 valid, keys ``cs18/`` (as before).
-    ``select``: the selection set (``coco_part`` select), keys ``cs18sel/``; new runs pass it, so the tests (valid,
-    extended) are scored only on final checkpoints."""
+    cs18_val_part: Literal["valid", "select"] = "select"
+    """``eval_cs18``'s pairs (row 33, Jonathan 2026-12-14). ``valid``: split1 valid, keys ``cs18/`` (the default
+    before row 35; runs recorded before keep it, ``cli.CHANGED_DEFAULTS``). ``select`` (default since row 35): the
+    selection set (``coco_part`` select), keys ``cs18sel/``, so the tests (valid, extended) are scored only on final
+    checkpoints; it also keeps the zero-shot checkpoints ``select*.pt`` (``SearchRunTask.select_metrics``)."""
+    best_criterion: Literal["found_cell_last", "found_cell_mean"] = "found_cell_last"
+    """What ``best.pt`` (the in-domain checkpoint, release val) maximises (row 35, Jonathan 2026-12-14):
+    ``found_cell_last`` = found_cell at the last glimpse (t9), mean over the prompt types; ``found_cell_mean`` = the
+    mean of found_cell over t1..t(T-1) (the default before row 35; runs recorded before keep it). Both under the
+    learned policy (random fixations without one) and ``prompt.best_prompt_type``."""
 
     # --- optimisation -----------------------------------------------------------------
     batch_size: int = 16

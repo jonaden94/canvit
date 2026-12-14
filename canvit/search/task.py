@@ -253,8 +253,30 @@ class SearchRunTask:
         overlaps the target box) under the learned policy, or under random fixations when no policy is trained
         (``--preset probe``). Prompt-cued: decisions 8 + 2026-12-02. Class-cued since 2026-12-11 (audit D2; the main
         metric is found_cell, Jonathan 2026-12-09); before: last-glimpse ``found`` (centre criterion), so a class-cued
-        run resumed across this change starts a new best."""
-        return "found_cell_mean_policy" if self._joint is not None else "found_cell_mean_random"
+        run resumed across this change starts a new best. Since row 35 (Jonathan 2026-12-14) new runs take found_cell
+        at the last glimpse instead (``cfg.best_criterion``; runs recorded before keep the mean)."""
+        p = "policy" if self._joint is not None else "random"
+        if self.cfg.best_criterion == "found_cell_mean":
+            return f"found_cell_mean_{p}"
+        key = f"found_cell_t{self.cfg.n_timesteps - 1}_{p}"
+        sel = self.cfg.prompt.best_prompt_type
+        return f"{sel}/{key}" if self._prompt_mode and sel != "mean" else key
+
+    @property
+    def select_metrics(self) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """The zero-shot checkpoints (row 35, Jonathan 2026-12-14), kept next to ``best.pt`` when the in-training
+        COCO-Search18 val runs on the selection set (``cfg.cs18_val_part`` select): file stem -> (metric to maximise,
+        keys stored with it). ``select``: found_cell at the last glimpse, mean over the prompt types; ``select_<type>``
+        per type (only with two types). Stored with each: that step's selection-set presence thresholds (head and
+        cosine score, per type), the threshold to use with that checkpoint. Empty otherwise."""
+        if not (self._cs18_on(self._joint) and self.cfg.cs18_val_part == "select"):
+            return {}
+        L, types = self.cfg.n_timesteps - 1, self._eval_prompt_types()
+        thr = {ty: tuple(f"cs18sel/{ty}/presence_thr{c}_t{L}_policy" for c in ("", "_cos")) for ty in types}
+        out = {"select": (f"cs18sel/found_cell_t{L}_policy", sum(thr.values(), ()))}
+        if len(types) > 1:
+            out |= {f"select_{ty}": (f"cs18sel/{ty}/found_cell_t{L}_policy", thr[ty]) for ty in types}
+        return out
 
     # --- capabilities & defaults ------------------------------------------
     def caps(self):
