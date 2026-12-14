@@ -222,8 +222,10 @@ class SearchConfig:
     """``coco_search18``: the class-cued COCO-Search18 path (``data_root``, ``split``, ``condition``).
     ``release``: a curated search release of get_datasets (``release_dir``; ``release.py``): text-cued
     trials, half of them target-absent; its training order is fixed by (``seed``, epoch, position)."""
-    release_dir: Path = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v5")
-    """``dataset='release'``: the release folder (its ``README.md`` is the spec). A new release = a new folder."""
+    release_dir: Path = Path("/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v6")
+    """``dataset='release'``: the release folder (its ``README.md`` is the spec). A new release = a new folder.
+    Default basic-v6 since 2026-12-14 (Jonathan, row 34; basic-v5 before): runs recorded before keep basic-v5 when
+    rebuilt or resumed (``cli.CHANGED_DEFAULTS``)."""
     visual_prompts: bool = False
     """Samples also carry the trial's visual prompt (``vp_feat`` [14, 768], ``vp_cov`` [14], ``vp_valid``; spec
     section 7 of a release with visual prompts, read from ``release_dir``). ``release``: the sampler's / val's

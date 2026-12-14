@@ -95,3 +95,22 @@ def test_d1_training_refuses_an_ignored_policy_lr():
     tyro.cli(cli.Command, args=PROMPT).check()  # the untouched default
     with pytest.raises(ValueError, match="policy-lr"):
         tyro.cli(cli.Command, args=PROMPT + ["--rl.policy-lr", "1e-3"]).check()
+
+
+V5 = "/user/henrich1/u25995/jonathan/datasets/visual_search/search_release/basic-v5"
+
+
+def test_row34_default_release_is_basic_v6_and_old_runs_keep_basic_v5():
+    cmd = tyro.cli(cli.Command, args=PROMPT)
+    assert cmd.cfg.release_dir.name == "basic-v6"
+    # recorded with the old default: rebuilt on basic-v5
+    cmd, drift = cli.command_from_run_config(_record(PROMPT, cfg__release_dir=V5))
+    assert str(cmd.cfg.release_dir) == V5 and drift == []
+    # a record without the field (before it existed): the old default
+    cmd, drift = cli.command_from_run_config(_record(PROMPT, cfg__release_dir=None))
+    assert str(cmd.cfg.release_dir) == V5 and drift == ["cfg.release_dir"]
+    # a run that typed its release keeps it (the exp52a launcher passes the vast path explicitly)
+    v6 = "/mnt/vast-nhr/projects/nib00021/jonathan/datasets/visual_search/search_release/basic-v6"
+    typed = PROMPT + ["--cfg.release-dir", v6]
+    cmd, drift = cli.command_from_run_config(_record(typed))
+    assert str(cmd.cfg.release_dir) == v6 and drift == []
