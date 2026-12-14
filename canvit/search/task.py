@@ -1390,7 +1390,8 @@ class SearchRunTask:
         out = {f"{k}_t{t}_{p}": full[f"{k}_t{t}_{p}"]
                for k in names for p in policies for t in range(T) if k in per_glimpse or t == T - 1}
         out |= {k: v for k, v in full.items() if k.startswith(("found_cos", "scene_cos", "saccade_len",
-                                                                 "presence_auc"))}
+                                                                 "presence_auc", "presence_thr",
+                                                                 "presence_acc_best", "presence_acc_thr"))}
         return full, out | {k: full[k] for k in band_keys}
 
     @staticmethod

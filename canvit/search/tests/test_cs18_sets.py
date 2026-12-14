@@ -77,8 +77,8 @@ def _evaluator(cfg):
     def evaluate(c, run_dir):
         task = _TinyPromptTask(c, rl=_rl(reward="fractional"))
         task._joint = base._joint  # build_policy's binding
-        task.evaluate(model=model, head=head, val_loader=base.build_val_loader(), device=torch.device("cpu"),
-                      step=0, joint=joint, run_dir=run_dir)
+        evaluate.out = task.evaluate(model=model, head=head, val_loader=base.build_val_loader(),
+                                     device=torch.device("cpu"), step=0, joint=joint, run_dir=run_dir)
         return json.loads((run_dir / "eval.jsonl").read_text())
     return evaluate
 
@@ -107,6 +107,8 @@ def test_presence_threshold_keys(tmp_path):
         assert row[f"{ty}/presence_acc_best_t2_policy"] >= row[f"{ty}/presence_acc_t2_policy"]
         assert row[f"{ty}/presence_acc_thr_t2_policy"] == row[f"{ty}/presence_acc_t2_policy"]
     assert "presence_thr_t2_policy" not in row and "presence_acc_best_t2_policy" in row
+    thr_keys = {k for k in row if "presence_thr" in k or "presence_acc_best" in k or "presence_acc_thr" in k}
+    assert thr_keys and thr_keys <= set(ev.out)  # also returned (tracker, harness.evaluate's record)
     plain = ev(cfg, tmp_path / "b")
     assert {k: v for k, v in row.items() if "presence_acc_thr" not in k} == plain  # nothing else moves
     with pytest.raises(ValueError, match="unknown keys"):
