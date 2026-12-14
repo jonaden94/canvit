@@ -324,14 +324,24 @@ def make_search_loaders(cfg: SearchConfig) -> tuple[DataLoader, DataLoader, list
 
 
 def make_search_val_loader(cfg: SearchConfig) -> tuple[DataLoader, list[str]]:
-    """The evaluation loader: ``cfg.coco_part``'s pairs (train pairs first, then valid), each category's text
+    """The evaluation loader: ``cfg.coco_part``'s pairs (train pairs first, then valid; ``select`` / ``extended``:
+    that set of ``cs18_sets.py``), each category's text
     replaced by ``cfg.coco_text`` (after the visual prompts, which are chosen by category)."""
     classes = coco_search18_classes(cfg.data_root)
     unknown = set(cfg.coco_text) - set(classes)
     if unknown:
         raise ValueError(f"--cfg.coco-text: {sorted(unknown)} are not COCO-Search18 categories {classes}")
-    parts = ("train", "valid") if cfg.coco_part == "trainval" else ("valid",)
-    recs = [r for part in parts for r in load_records(cfg, part, classes)]
+    if cfg.coco_part in ("select", "extended"):  # row 33: a part of split1 train (cs18_sets.py)
+        if cfg.split != 1:
+            raise ValueError(f"--cfg.coco-part {cfg.coco_part} is a part of split1 train; use --cfg.split 1")
+        from .cs18_sets import load_sets
+        keep = load_sets()[cfg.coco_part]
+        recs = [r for r in load_records(cfg, "train", classes)
+                if (r.path.name, r.text, "TA" if r.bbox_xywh is None else "TP") in keep]
+        log.info("COCO-Search18 split1 train, %s set: %d pairs", cfg.coco_part, len(recs))
+    else:
+        parts = ("train", "valid") if cfg.coco_part == "trainval" else ("valid",)
+        recs = [r for part in parts for r in load_records(cfg, part, classes)]
     recs, vp = _with_test_prompts(cfg, recs)
     if cfg.coco_text:
         from dataclasses import replace

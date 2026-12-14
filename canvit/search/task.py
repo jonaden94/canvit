@@ -29,7 +29,9 @@ from canvit.harness.rollout.viewpoint import ViewpointType
 
 from .config import SearchConfig, resolve_search_rl, search_policy_config
 from .loss import (
+    accuracy_at,
     argmax_centres,
+    best_threshold,
     box_centres,
     cell_overlaps_box,
     inside_box,
@@ -1034,6 +1036,9 @@ class SearchRunTask:
         if not policies:
             raise ValueError(f"no fixation rule to validate: --cfg.eval-policies {self.cfg.eval_policies} without a "
                              "trained policy; list random and/or greedy")
+        bad = set(self.cfg.presence_threshold) - {f"{t}{c}" for t in ("text", "visual", "class") for c in ("", "_cos")}
+        if bad:
+            raise ValueError(f"--cfg.presence-threshold: unknown keys {sorted(bad)} (text, visual, class, + _cos)")
         kw = dict(model=model, val_loader=val_loader, device=device, step=step, run_dir=run_dir, joint=joint)
         per, full, out = self._evaluate_retinas(model, kw, policies=policies)
         flat = {**full, **{f"{name}/{k}": v for name, d in per.items() for k, v in d.items()}}
@@ -1044,10 +1049,11 @@ class SearchRunTask:
         if self._cs18_on(joint):  # the zero-shot test next to the release val (cfg.eval_cs18)
             t_cs = time.perf_counter()
             kw_cs = kw | dict(val_loader=self._cs18_val_loader())
-            per_c, full_c, out_c = self._evaluate_retinas(model, kw_cs, policies=["policy"], viz_prefix="cs18/")
-            flat |= {f"cs18/{k}": v for k, v in full_c.items()}
-            flat |= {f"cs18/{name}/{k}": v for name, d in per_c.items() for k, v in d.items()}
-            out |= {f"cs18/{k}": v for k, v in out_c.items()}
+            px = "cs18/" if self.cfg.cs18_val_part == "valid" else "cs18sel/"  # row 33: select = selection set
+            per_c, full_c, out_c = self._evaluate_retinas(model, kw_cs, policies=["policy"], viz_prefix=px)
+            flat |= {f"{px}{k}": v for k, v in full_c.items()}
+            flat |= {f"{px}{name}/{k}": v for name, d in per_c.items() for k, v in d.items()}
+            out |= {f"{px}{k}": v for k, v in out_c.items()}
             log.info("step %d  COCO-Search18 val: %.1fs", step, time.perf_counter() - t_cs)
         if run_dir is not None:
             import json
@@ -1078,7 +1084,8 @@ class SearchRunTask:
         finally:
             patcher.set_retinas(None)
         keys = set.intersection(*(set(v) for v in per.values()))
-        full = {k: sum(v[k] for v in per.values()) / len(per) for k in sorted(keys)}
+        # a mean of thresholds means nothing (row 33): presence_thr keys stay per retina only
+        full = {k: sum(v[k] for v in per.values()) / len(per) for k in sorted(keys) if "presence_thr" not in k}
         first = next(iter(outs.values()))
         out = {k: sum(o[k] for o in outs.values()) / len(outs) for k in first if all(k in o for o in outs.values())}
         L = T - 1
@@ -1101,7 +1108,7 @@ class SearchRunTask:
             from dataclasses import replace
 
             from .data import make_search_val_loader
-            cfg = replace(self.cfg, dataset="coco_search18", coco_part="valid", coco_text={})
+            cfg = replace(self.cfg, dataset="coco_search18", coco_part=self.cfg.cs18_val_part, coco_text={})
             self._cs18_loader, _ = make_search_val_loader(cfg)
         return self._cs18_loader
 
@@ -1143,8 +1150,8 @@ class SearchRunTask:
             out |= {f"{ty}/{k}": v for k, v in o.items()}
         for src, dst in ((0, full), (1, out)):
             first = next(iter(per.values()))[src]
-            for k in first:
-                if all(k in d[src] for d in per.values()):
+            for k in first:  # presence_thr: per type only (a mean of thresholds means nothing, row 33)
+                if all(k in d[src] for d in per.values()) and "presence_thr" not in k:
                     dst[k] = sum(d[src][k] for d in per.values()) / len(per)
         sel = self.cfg.prompt.best_prompt_type
         if sel != "mean" and sel in per:
@@ -1350,6 +1357,18 @@ class SearchRunTask:
                         full[f"presence_auc_cos_t{t}_{p}"] = roc_auc(torch.cat(auc_cos[p][t]), labels)
                     if auc_head[p][t]:
                         full[f"presence_auc_t{t}_{p}"] = roc_auc(torch.cat(auc_head[p][t]), labels)
+                # row 33: the best-accuracy presence threshold at the last glimpse (chosen on COCO-Search18's
+                # selection set), and the accuracy at a given one (--cfg.presence-threshold, keyed by cue type)
+                ty = prompt_type or "class"
+                for tag, sc in (("", auc_head[p][T - 1]), ("_cos", auc_cos[p][T - 1] if cosine else [])):
+                    if not sc:
+                        continue
+                    sc = torch.cat(sc)
+                    thr, acc = best_threshold(sc, labels)
+                    full[f"presence_thr{tag}_t{T - 1}_{p}"] = thr
+                    full[f"presence_acc_best{tag}_t{T - 1}_{p}"] = acc
+                    if (given := self.cfg.presence_threshold.get(f"{ty}{tag}")) is not None:
+                        full[f"presence_acc_thr{tag}_t{T - 1}_{p}"] = accuracy_at(sc, labels, given)
         band_keys: list[str] = []
         if has_bands:
             for p in policies:

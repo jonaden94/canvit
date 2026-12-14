@@ -249,11 +249,14 @@ class SearchConfig:
     (``prompt.train_timesteps`` / ``prompt.train_length_continue``, ``SearchRunTask._train_length``; validation keeps
     ``n_timesteps``), with ``prompt.bptt_chunk`` chunks (the frozen prompt-cued runs' regime), so a class-cued run
     trains like run 8. Off: every step ``n_timesteps`` glimpses, no BPTT (as before). Prompt-cued search always draws."""
-    coco_part: Literal["valid", "trainval"] = "valid"
+    coco_part: Literal["valid", "trainval", "select", "extended"] = "valid"
     """Evaluation on COCO-Search18 only (``harness.evaluate``): the pairs to evaluate. ``valid``: the split's valid
     pairs (training-time validation reads these). ``trainval``: train + valid pairs, the zero-shot test of a model
-    that never trained on COCO-Search18 (the curated release holds out all its pictures). Training refuses
-    ``trainval``."""
+    that never trained on COCO-Search18 (the curated release holds out all its pictures). ``select`` / ``extended``
+    (row 33, Jonathan 2026-12-14; split1 only): split1 train's selection set (checkpoint + presence threshold are
+    chosen on it, nothing is reported from it) and the extended test (the rest of split1 train), both without the
+    pictures that are also valid pictures (``cs18_sets.py``, file ``cs18_sets_split1.json``). Training refuses all
+    but ``valid``."""
     coco_text: dict[str, str] = field(default_factory=dict)
     """Evaluation on COCO-Search18 only: the text prompt of these categories instead of the category name, e.g.
     ``--cfg.coco-text mouse "computer mouse"``. Keys must be COCO-Search18 categories. Empty = the names."""
@@ -350,6 +353,16 @@ class SearchConfig:
     ``vp_test``). Keys ``cs18/<key>`` (with ``--cfg.retina all`` also ``cs18/<retina>/<key>``); never part of
     ``best_metric``. Seeded like the release val, so training is unchanged. Off: ``--cfg.no-eval-cs18``; no effect
     in other modes."""
+    presence_threshold: dict[str, float] = field(default_factory=dict)
+    """Evaluation (row 33): a presence threshold per cue type (keys ``text``, ``visual``, ``class``; the cosine
+    baseline's score ``text_cos`` / ``visual_cos``), e.g. the one chosen on the selection set; adds
+    ``presence_acc_thr[_cos]_t<T-1>_<policy>`` (accuracy of "present iff score > threshold"; the head's score is
+    its logit). Every eval also logs ``presence_thr[_cos]`` / ``presence_acc_best[_cos]`` (best-accuracy threshold
+    and its accuracy). Empty: nothing added."""
+    cs18_val_part: Literal["valid", "select"] = "valid"
+    """``eval_cs18``'s pairs (row 33, Jonathan 2026-12-14). ``valid``: split1 valid, keys ``cs18/`` (as before).
+    ``select``: the selection set (``coco_part`` select), keys ``cs18sel/``; new runs pass it, so the tests (valid,
+    extended) are scored only on final checkpoints."""
 
     # --- optimisation -----------------------------------------------------------------
     batch_size: int = 16

@@ -150,6 +150,10 @@ case $ARM in
 esac
 # c2's human eval per prompt type (canvit_manager 2026-12-08; logging only, val/human/{text,visual}/*), at the val steps
 HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-data /mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/online_eval/cs18_fitscore_tp_100x5_s0.pt}"
+# Row 33 (Jonathan 2026-12-14): CS18_VAL_PART=select -> the in-training COCO-Search18 val on the selection set of split1
+# train (keys cs18sel/; checkpoint + presence threshold are chosen there, valid / extended are scored on final checkpoints
+# only). Unset: split1 valid as before (keys cs18/), args unchanged.
+[ -n "${CS18_VAL_PART:-}" ] && ARM_ARGS="$ARM_ARGS --cfg.cs18-val-part $CS18_VAL_PART"
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"

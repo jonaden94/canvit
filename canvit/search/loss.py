@@ -130,6 +130,29 @@ def square_overlaps_box(points: Tensor, boxes: Tensor, *, box_frac: float) -> Te
     return ((ix * iy > 0) & valid).any(-1)
 
 
+def best_threshold(scores: Tensor, labels: Tensor) -> tuple[float, float]:
+    """(threshold, accuracy) of the rule "present iff score > threshold" with the best accuracy on ``scores`` [N] /
+    boolean ``labels`` [N] (row 33: the presence threshold chosen on COCO-Search18's selection set). Candidates: the
+    midpoints between consecutive distinct scores, and min - 1 / max + 1 (all present / all absent); ties -> the one
+    closest to 0 (the trained decision, logit 0). NaN, NaN for no trials."""
+    s, y = scores.double().flatten(), labels.bool().flatten()
+    if s.numel() == 0:
+        return float("nan"), float("nan")
+    u = torch.unique(s)  # sorted
+    cand = torch.cat([u[:1] - 1, (u[1:] + u[:-1]) / 2, u[-1:] + 1])
+    pred = s[None, :] > cand[:, None]  # [candidates, N]
+    acc = (pred == y[None, :]).double().mean(1)
+    best = acc == acc.max()
+    i = int(torch.where(best, cand.abs(), torch.full_like(cand, float("inf"))).argmin())
+    return float(cand[i]), float(acc[i])
+
+
+def accuracy_at(scores: Tensor, labels: Tensor, threshold: float) -> float:
+    """Accuracy of "present iff score > threshold"."""
+    s, y = scores.double().flatten(), labels.bool().flatten()
+    return float(((s > threshold) == y).double().mean()) if s.numel() else float("nan")
+
+
 def roc_auc(scores: Tensor, labels: Tensor) -> float:
     """ROC AUC of ``scores`` [N] for the boolean ``labels`` [N] (Mann-Whitney U with average ranks for ties): the
     probability that a positive scores above a negative, ties counting half. NaN without both classes."""

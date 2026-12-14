@@ -146,6 +146,15 @@ Owner decisions of 2026-11-26, revised 2026-12-02 (tokens, input scale, cell met
   text for the named categories). COCO-Search18 validation also reports the last glimpse per category
   (`..._cat<name>`, e.g. `found_t9_policy_catpotted_plant`, `n_trials_cat<name>`; in the returned metrics for
   prompt-cued models, in `eval.jsonl` only for class-cued runs).
+- **COCO-Search18 selection set and extended test (2026-12-14):** split1 train is cut once into a selection set (1,296
+  trials, 36 per category and target present/absent) and an extended test (3,009 trials), without the pictures that are
+  also valid pictures (`canvit/search/cs18_sets.py`, file `cs18_sets_split1.json`). Models that never train on
+  COCO-Search18 choose their checkpoint and presence threshold on the selection set and are tested on `valid` and
+  `extended`: `--cfg.coco-part select|extended`. In training, `--cfg.cs18-val-part select` runs the COCO-Search18 val on
+  the selection set (keys `cs18sel/`; default `valid`, keys `cs18/`). Every validation logs, per cue type at the last
+  glimpse, the best-accuracy presence threshold `presence_thr_t<T-1>_<rule>` and its accuracy `presence_acc_best_...`
+  (`_cos`: the cosine baseline's score); `--cfg.presence-threshold text <x> visual <y>` adds the accuracy at a given
+  threshold, `presence_acc_thr_...` ("present" iff the score is above it; the head's score is its logit).
 - **DDP** on the release (2026-11-26, 2x A100 test job 17581598): ranks train on disjoint shares of each epoch,
   parameters stay identical, every trainable parameter gets a gradient tensor each step (zero where the rank's
   batch does not use it). A resume is data-exact (the same trials), not RNG-exact (augmentation, fixation sampling
