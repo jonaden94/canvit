@@ -260,18 +260,27 @@ def centre_bias_loo(people: dict, shape=GRID, bandwidth: float | None = None) ->
 # ---------------------------------------------------------------------------------------------------------- calibration
 
 
-def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_score: np.ndarray) -> np.ndarray:
+def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_score: np.ndarray,
+             device: str = "cpu") -> np.ndarray:
     """Our calibration (canvit.scanpath.online.fit_calibration: pysaliency's family, SLSQP, each group weighs one;
-    the initial blur pysaliency's 20 px in cells), fitted on (x_fit, rc_fit) and applied to x_score: log p [N, H, W]."""
+    the initial blur pysaliency's 20 px in cells), fitted on (x_fit, rc_fit) and applied to x_score: log p [N, H, W].
+    ``device``: where the maps live during the fit (SLSQP itself runs on the CPU); 'cuda' only in the main process."""
     import torch
 
     from canvit.scanpath.online import calibrated_log_probs, fit_calibration
     torch.set_num_threads(1)
     blur = 20.0 * x_fit.shape[2] / IMAGE_SIZE[0]
     _, g = np.unique(group_fit, return_inverse=True)
-    smp, lo, hi = fit_calibration(torch.from_numpy(x_fit).float(), torch.from_numpy(rc_fit).long(),
-                                  torch.from_numpy(g), blur_cells=blur)
-    return calibrated_log_probs(smp, lo, hi, torch.from_numpy(x_score).float()).double().numpy()
+    smp, lo, hi = fit_calibration(torch.from_numpy(x_fit).float().to(device), torch.from_numpy(rc_fit).long().to(device),
+                                  torch.from_numpy(g).to(device), blur_cells=blur)
+    out = [calibrated_log_probs(smp, lo, hi, torch.from_numpy(c).float().to(device)).double().cpu().numpy()
+           for c in np.array_split(x_score, max(1, len(x_score) // 2048))]
+    return np.concatenate(out)
+
+
+def fit_ours_cuda(x_fit, rc_fit, group_fit, x_score):
+    """fit_ours with the maps on the GPU (test_a(..., fit_fn=fit_ours_cuda, fit_procs=1))."""
+    return fit_ours(x_fit, rc_fit, group_fit, x_score, device="cuda")
 
 
 FORMS = ("std", "rank-fix")  # calibration input forms of test_a (PROTOCOL Test A 4; calib/README.md, 2026-12-16)
@@ -487,7 +496,7 @@ def _form_tag(form: str) -> str:
 
 def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = True, fit_fn: Callable = fit_ours,
            forms=FORMS, folds: dict[str, int] | None = None, grids=(GRID, GRID_CHECK), snap: bool = True,
-           procs: int = 8) -> pd.DataFrame:
+           procs: int = 8, fit_procs: int | None = None) -> pd.DataFrame:
     """Test A table for ``models``: dicts with name, variant ('noban' / 'ban'), kind (KINDS), src (folder, tar,
     ``x.tar:PREFIX`` or ``x.zip:PREFIX``), checkpoint (text), ban_at_scoring (variant 'ban' made here from the maps
     without a ban: ban_at_scoring), logpix (added to 'logit' maps; default: the zip's logpix.npy).
@@ -496,7 +505,8 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
     they are (grid_values; Kümmerer's standard conversion, banned cells untouched); 'rank-fix' = rank_fix, banned
     cells first set to the lowest value of the method's maps without the ban (canvit_manager 2026-12-16).
     A 'ban' variant needs the same model's 'noban' variant in the list.
-    ``folds``: picture -> fold (default: picture_folds of the condition's pictures).
+    ``folds``: picture -> fold (default: picture_folds of the condition's pictures). ``forms=()``: no fits (AUC,
+    sAUC, uncalibrated only). ``fit_procs``: processes for the fits (1 for a GPU fit_fn).
     NSS_raw (NSS of the raw map) is kept only to reproduce other people's tables: it changes with how peaked a map is,
     so it is NOT for reporting; report NSS_cal_f."""
     folds = folds or picture_folds([p for _, p in people])
@@ -545,7 +555,7 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
         if "LL_uncal" not in df:
             df["LL_uncal"] = df["IG_uncal"] = np.nan
         loaded.append((mi, df, maps, xy, trial))
-    logps = calibrate_many(inputs, procs=procs)
+    logps = calibrate_many(inputs, procs=procs if fit_procs is None else fit_procs) if inputs else {}
     frames = []
     for mi, df, maps, xy, trial in loaded:
         for gi, g in enumerate(grids):
