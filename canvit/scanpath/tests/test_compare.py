@@ -141,3 +141,66 @@ def test_auc_density_equals_auc_for_a_density():
     xy = rng.random((3, 2))
     fr = C.full_resolution_metrics(d, xy, np.array(["a", "b", "c"]), logp=np.log(d))
     assert np.allclose(fr[:, 4], fr[:, 0], atol=1e-6)
+
+
+def test_rank_fix_ignores_any_global_monotone_change():
+    rng = np.random.default_rng(4)
+    x = rng.random((12, 5, 8)) + 0.01
+    rc = np.stack([rng.integers(0, 5, 12), rng.integers(0, 8, 12)], 1)
+    a = C.rank_fix(x[:8], rc[:8], x)
+    for g in (np.log, np.sqrt, lambda v: v ** 3):
+        assert np.array_equal(a, C.rank_fix(g(x[:8]), rc[:8], g(x)))
+    assert a.min() >= 0 and a.max() <= 1
+
+
+def _people_and_records(tmp_path, n_pic=10, h=5, w=8):
+    """Synthetic conditional records (Haoze's fields) whose map is peaked at the next fixation, plus the people."""
+    rng = np.random.default_rng(5)
+    people = {}
+    for i in range(n_pic):
+        key = ("cup", f"{i:03d}.jpg")
+        xy = [rng.random((4, 2)).astype(np.float32) * 0.9 + 0.05 for _ in range(2)]
+        people[key] = {"xy": xy, "subject": [1, 2], "bbox": np.array([100., 100., 50., 50.]), "correct": [1, 1]}
+        hxy = np.stack(xy)
+        hm = np.full((2, 4, h, w), -3.0, np.float32)
+        px = C._pixels(hxy.reshape(-1, 2), (w, h)).reshape(2, 4, 2)
+        for s in range(2):
+            for k in range(4):
+                hm[s, k, px[s, k, 1], px[s, k, 0]] = 3.0
+        np.savez(tmp_path / f"cup_{i:03d}.npz", human_xy=hxy, heatmaps=hm, subject_ids=np.array([1, 2]),
+                 bbox=np.array([100., 100., 50., 50.]), image_path=np.array(f"/x/{i:03d}.jpg"),
+                 target_category=np.array("cup"))
+    return people
+
+
+def test_ban_at_scoring_bans_the_earlier_fixation_cells(tmp_path):
+    people = _people_and_records(tmp_path)
+    df, maps = C.flatten_conditional(tmp_path, people)
+    banned, kind = C.ban_at_scoring(maps, "logit", df, people, low=-9.0)
+    assert kind == "prob" and np.allclose(banned.sum((1, 2)), 1)
+    i = int(np.flatnonzero(df.k.to_numpy() == 3)[0])
+    t = people[(df.target[i], df.picture[i])]
+    prev = C._pixels(t["xy"][int(df.person_idx[i])][:3], (8, 5))
+    assert np.all(banned[i, prev[:, 1], prev[:, 0]] < 1e-11)
+    s, _ = C.ban_at_scoring(maps, "score", df, people, low=-9.0)
+    assert np.all(s[i, prev[:, 1], prev[:, 0]] == -9.0)
+
+
+def test_test_a_end_to_end_plumbing(tmp_path):
+    """Both forms, both variants (the ban made at scoring), columns present and finite; with a stand-in calibrator
+    (the input normalised as a density) the peaked maps beat the centre bias."""
+    people = _people_and_records(tmp_path)
+
+    def fit_stub(x_fit, rc_fit, group_fit, x_score):
+        x = np.asarray(x_score, np.float64) + 1e-6
+        return np.log(x / x.sum((1, 2), keepdims=True))
+
+    models = [{"name": "m", "variant": "noban", "kind": "logit", "src": tmp_path},
+              {"name": "m", "variant": "ban", "kind": "logit", "src": tmp_path, "ban_at_scoring": True}]
+    df = C.test_a(models, people, "TP", fit_fn=fit_stub, grids=((5, 8),), procs=1)
+    assert len(df) == 2 * 10 * 2 * 3
+    for col in ("LL_cal_std", "IG_cal_std", "NSS_cal_std", "AUC_density_std", "LL_cal_rankfix", "IG_cal_rankfix"):
+        assert np.isfinite(df[col]).all(), col
+    nb = df[df.variant == "noban"]
+    assert nb.IG_cal_std.mean() > 0 and np.isfinite(nb.IG_uncal).all()
+    assert df[df.variant == "ban"].IG_uncal.isna().all()

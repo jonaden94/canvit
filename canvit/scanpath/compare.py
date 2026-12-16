@@ -47,8 +47,9 @@ HUMAN_MIX = (0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7)  # people row: weight of
 
 
 def iter_records(src: str | Path) -> Iterator[dict]:
-    """Every ``.npz`` trial record in a folder, a ``.tar``, or a ``.zip:PREFIX`` (members under PREFIX/, e.g. c1's
-    exports ``<name>_<cue>_greedy.zip:TP``), read in memory, sorted by name."""
+    """Every ``.npz`` trial record in a folder, a ``.tar`` (or ``.tar:PREFIX``, members under PREFIX/, e.g. HAT's
+    ``hat_TP_tf.tar:hat_TP_tf/noior``), or a ``.zip:PREFIX`` (e.g. c1's exports ``<name>_<cue>_greedy.zip:TP``),
+    read in memory, sorted by name."""
     if ".zip:" in str(src):
         path, prefix = str(src).split(".zip:")
         with zipfile.ZipFile(path + ".zip") as zf:
@@ -62,8 +63,13 @@ def iter_records(src: str | Path) -> Iterator[dict]:
             with np.load(p) as z:
                 yield {k: z[k] for k in z.files}
         return
+    prefix = ""
+    if ".tar:" in str(src):
+        src, prefix = str(src).split(".tar:")
+        src, prefix = src + ".tar", prefix.rstrip("/") + "/"
     with tarfile.open(src) as tar:
-        members = sorted((m for m in tar.getmembers() if m.name.endswith(".npz")), key=lambda m: m.name)
+        members = sorted((m for m in tar.getmembers() if m.name.endswith(".npz") and m.name.startswith(prefix)),
+                         key=lambda m: m.name)
         for m in members:
             with np.load(io.BytesIO(tar.extractfile(m).read())) as z:
                 yield {k: z[k] for k in z.files}
@@ -130,11 +136,12 @@ def flatten_conditional(src, people: dict | None = None) -> tuple[pd.DataFrame, 
             hit = _in_box(hxy[s] * IMAGE_SIZE, bbox) & valid[s]
             for k in range(1, hxy.shape[1]):
                 if valid[s, k]:
-                    rows.append((key[1], key[0], int(subj[s]), k, int(n_left[k]), float(hxy[s, k, 0]),
+                    rows.append((key[1], key[0], int(subj[s]), s, k, int(n_left[k]), float(hxy[s, k, 0]),
                                  float(hxy[s, k, 1]), float(hxy[s, k - 1, 0]), float(hxy[s, k - 1, 1]),
                                  bool(hit[:k].any()), *bbox))
                     maps.append(hm[s, k])
-    df = pd.DataFrame(rows, columns=["picture", "target", "person", "k", "n_people_k", "x", "y", "x_prev", "y_prev",
+    df = pd.DataFrame(rows, columns=["picture", "target", "person", "person_idx", "k", "n_people_k", "x", "y",
+                                     "x_prev", "y_prev",
                                      "person_hit_before", "bx", "by", "bw", "bh"])
     return df, np.stack(maps).astype(np.float32)
 
@@ -188,7 +195,7 @@ def _finite_below(m: np.ndarray) -> np.ndarray:
 
 
 def calibration_input(maps: np.ndarray, kind: str) -> np.ndarray:
-    """The map in the form the calibration gets (PROTOCOL Test A 4; calib/README.md):
+    """The own-max form (dropped by Jonathan 2026-12-16, not used by test_a; kept for calib/ban_floor.py):
     'logit' (scores before a softmax, or log densities): x = m - max(m); 'prob' (a probability or density map):
     x = log m - max(log m); 'score' (non-negative scores, e.g. IVSN, SemBA): as they are. Banned cells may be -inf."""
     m = np.asarray(maps, np.float64)
@@ -267,35 +274,67 @@ def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_sco
     return calibrated_log_probs(smp, lo, hi, torch.from_numpy(x_score).float()).double().numpy()
 
 
+FORMS = ("std", "rank-fix")  # calibration input forms of test_a (PROTOCOL Test A 4; calib/README.md, 2026-12-16)
+
+
+def rank_fix(x_fit: np.ndarray, rc_fit: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """The 'rank-fix' input form, fitted on (x_fit, rc_fit) and applied to x: each value -> its quantile among all
+    cells of the fitting maps (global, not per map), then a piecewise-linear remap so that the calibrator's 20 equally
+    spaced curve points fall on 10 quantiles of all cells and 10 quantiles of the values at the fixations (both in
+    rank space). Unchanged by any monotone change of all values together (calib/README.md, last section)."""
+    srt = np.sort(np.asarray(x_fit, np.float64).ravel())
+
+    def rank(v):
+        return np.searchsorted(srt, v, side="right") / len(srt)
+
+    pts = np.sort(np.concatenate([np.linspace(0, 1, 10), np.quantile(rank(at_cells(x_fit, rc_fit)),
+                                                                     np.linspace(0, 1, 10))]))
+    pts = np.maximum.accumulate(pts + np.arange(20) * 1e-9)  # strictly increasing
+    pts = (pts - pts[0]) / (pts[-1] - pts[0])
+    return np.interp(rank(x), pts, np.linspace(0, 1, 20))
+
+
 _CAL: dict = {}  # filled before a pool forks: the workers read it, nothing is pickled
 
 
 def _cal_job(a):
-    fold, fit_fn = a
-    x, rc, group, fold_of = _CAL["x"], _CAL["rc"], _CAL["group"], _CAL["fold"]
+    key, fold = a
+    c = _CAL[key]
+    x, rc, group, fold_of = c["x"], c["rc"], c["group"], c["fold"]
     test = fold_of == fold
     if not test.any():
-        return fold, test, None
-    return fold, test, fit_fn(x[~test], rc[~test], group[~test], x[test])
+        return key, test, None
+    if c["form"] == "rank-fix":
+        x = rank_fix(x[~test], rc[~test], x).astype(np.float32)
+    elif c["form"] != "std":
+        raise ValueError(f"form must be one of {FORMS}, got {c['form']!r}")
+    return key, test, c["fit_fn"](x[~test], rc[~test], group[~test], x[test])
 
 
-def calibrate(x: np.ndarray, rc: np.ndarray, group: np.ndarray, fold: np.ndarray, *,
-              fit_fn: Callable = fit_ours, procs: int = FOLDS) -> np.ndarray:
-    """Cross-validated calibrated log densities [N, H, W]: every fold's maps are transformed by a calibration fitted
-    on the other folds (PROTOCOL Test A 4). ``x``: the calibration input (calibration_input, ban floor applied), ``rc``
-    [N, 2] the fixation's (row, col) on the grid, ``group`` [N] the averaging unit of the fit, ``fold`` [N]."""
-    _CAL.update(x=x, rc=rc, group=group, fold=fold)
-    out = np.empty(x.shape, np.float64)
-    jobs = [(f, fit_fn) for f in np.unique(fold)]
+def calibrate_many(inputs: dict, *, procs: int = FOLDS) -> dict:
+    """Cross-validated calibrated log densities of several inputs, all fits in one pool (input x fold): every fold's
+    maps are transformed by a calibration fitted on the other folds (PROTOCOL Test A 4). ``inputs``: key -> dict(x
+    [N, H, W] the values, rc [N, 2] the fixation's (row, col) on the grid, group [N] the averaging unit of the fit,
+    fold [N], form (FORMS; fitted on the fitting folds only), fit_fn). Returns key -> [N, H, W] log p."""
+    _CAL.clear()
+    _CAL.update(inputs)
+    jobs = [(k, f) for k, c in inputs.items() for f in np.unique(c["fold"])]
     if procs > 1:
         with Pool(min(procs, len(jobs))) as pool:
             res = pool.map(_cal_job, jobs, chunksize=1)
     else:
         res = [_cal_job(j) for j in jobs]
-    for _, test, lp in res:
+    out = {k: np.full(c["x"].shape, np.nan) for k, c in inputs.items()}
+    for k, test, lp in res:
         if lp is not None:
-            out[test] = lp
+            out[k][test] = lp
     return out
+
+
+def calibrate(x: np.ndarray, rc: np.ndarray, group: np.ndarray, fold: np.ndarray, *,
+              fit_fn: Callable = fit_ours, form: str = "std", procs: int = FOLDS) -> np.ndarray:
+    """calibrate_many for one input."""
+    return calibrate_many({0: dict(x=x, rc=rc, group=group, fold=fold, form=form, fit_fn=fit_fn)}, procs=procs)[0]
 
 
 # ---------------------------------------------------------------------------------------------------------- metrics
@@ -393,21 +432,90 @@ def predicted_lengths(maps: np.ndarray, kind: str, prev_xy: np.ndarray) -> tuple
     return top, (np.exp(lp) * d).sum((1, 2))
 
 
+def zip_logpix(src) -> np.ndarray | None:
+    """c1's exports of our policies: ``logpix.npy`` in the zip (log of display pixels per cell). Their density is
+    softmax(score + logpix). None for other sources."""
+    s = str(src)
+    if ".zip:" not in s:
+        return None
+    with zipfile.ZipFile(s.split(".zip:")[0] + ".zip") as zf:
+        if "logpix.npy" not in zf.namelist():
+            return None
+        return np.load(io.BytesIO(zf.read("logpix.npy")))
+
+
+def grid_values(maps: np.ndarray, kind: str, shape, centred: bool = True) -> np.ndarray:
+    """The values every calibration form starts from, on grid ``shape``: the method's density ('logit': softmax,
+    'prob': normalised), resized keeping its mass and renormalised; 'score' maps: the scores resized."""
+    if kind == "score":
+        return resize(maps, shape, centred)
+    p = resize(np.exp(uncalibrated_log_probs(maps, kind)), shape, centred)
+    return p / p.sum((1, 2), keepdims=True)
+
+
+BAN_FLOOR = 1e-12  # density of a banned cell before renormalising (Haoze's IOR_FLOOR; HAT, IVSN, SemBA records)
+
+
+def ban_at_scoring(maps: np.ndarray, kind: str, df: pd.DataFrame, people: dict, low: float) -> tuple[np.ndarray, str]:
+    """The revisit ban for maps that have none (our models, the cosine map), at scoring (PROTOCOL Test A 1): for the
+    row of fixation k of a person (``person_idx``: position in the fixation file, which flatten_conditional checks
+    against the record), the cells of that person's f_0..f_{k-1} (one cell per fixation, the map's own
+    grid) are banned. Density maps ('logit', 'prob') become densities with BAN_FLOOR there, renormalised (as the
+    other methods' ban records); 'score' maps get ``low`` there (the lowest value of the method's maps without the
+    ban). Returns (maps, kind)."""
+    n, h, w = maps.shape
+    hist = {}
+    for (target, pic), t in people.items():
+        for s, xy in enumerate(t["xy"]):
+            hist[(target, pic, s)] = _pixels(xy, (w, h))
+    if kind == "score":
+        out = np.array(maps, np.float64)
+    else:
+        out = np.exp(uncalibrated_log_probs(maps, kind))
+    for i, (target, pic, s, k) in enumerate(df[["target", "picture", "person_idx", "k"]].itertuples(index=False)):
+        c = hist[(target, pic, int(s))][:k]
+        out[i, c[:, 1], c[:, 0]] = low if kind == "score" else 0.0
+    if kind == "score":
+        return out, "score"
+    out = np.where(out > 0, out, BAN_FLOOR)
+    return out / out.sum((1, 2), keepdims=True), "prob"
+
+
+def _form_tag(form: str) -> str:
+    return form.replace("-", "")
+
+
 def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = True, fit_fn: Callable = fit_ours,
-           folds: dict[str, int] | None = None, grids=(GRID, GRID_CHECK), snap: bool = True,
-           use_ban_floor: bool = True, procs: int = 8) -> pd.DataFrame:
-    """Test A table for ``models``: dicts with name, variant ('noban' / 'ban'), kind (KINDS), src (folder or tar),
-    checkpoint (text), optionally form (the calibration input form, a KIND; default: kind). A 'ban' variant needs the same model's 'noban' variant in the list (its ban floor).
-    ``folds``: picture -> fold (default: picture_folds of the condition's pictures). ``use_ban_floor=False``: banned
-    cells keep their own values (only to reproduce Haoze's table).
+           forms=FORMS, folds: dict[str, int] | None = None, grids=(GRID, GRID_CHECK), snap: bool = True,
+           procs: int = 8) -> pd.DataFrame:
+    """Test A table for ``models``: dicts with name, variant ('noban' / 'ban'), kind (KINDS), src (folder, tar,
+    ``x.tar:PREFIX`` or ``x.zip:PREFIX``), checkpoint (text), ban_at_scoring (variant 'ban' made here from the maps
+    without a ban: ban_at_scoring), logpix (added to 'logit' maps; default: the zip's logpix.npy).
+    Per form f in ``forms`` (FORMS; suffix _std / _rankfix): LL_cal_f, IG_cal_f (40x64; also on 20x32 with the
+    suffix _20x32), NSS_cal_f and AUC_density_f (the calibrated density at full resolution). 'std' = the values as
+    they are (grid_values; Kümmerer's standard conversion, banned cells untouched); 'rank-fix' = rank_fix, banned
+    cells first set to the lowest value of the method's maps without the ban (canvit_manager 2026-12-16).
+    A 'ban' variant needs the same model's 'noban' variant in the list.
+    ``folds``: picture -> fold (default: picture_folds of the condition's pictures).
     NSS_raw (NSS of the raw map) is kept only to reproduce other people's tables: it changes with how peaked a map is,
-    so it is NOT for reporting; report NSS_cal."""
+    so it is NOT for reporting; report NSS_cal_f."""
     folds = folds or picture_folds([p for _, p in people])
     cb = {g: centre_bias_loo(people, g) for g in grids}
-    floors: dict = {}
-    frames = []
-    for m in sorted(models, key=lambda m: m["variant"] != "noban"):  # each 'noban' first: it sets the floor
+    lows: dict = {}  # (name, grid) -> lowest value without the ban; (name, None) -> on the native maps
+    loaded, inputs = [], {}
+    for mi, m in enumerate(sorted(models, key=lambda m: m["variant"] != "noban")):  # each 'noban' first
         df, maps = flatten_conditional(m["src"], people)
+        kind = m["kind"]
+        if kind == "logit":
+            lpx = m["logpix"] if "logpix" in m else zip_logpix(m["src"])
+            if lpx is not None:
+                maps = maps + np.asarray(lpx, np.float32)
+        if m["variant"] == "noban":
+            lows[(m["name"], None)] = float(maps.min())
+        elif (m["name"], None) not in lows:
+            raise ValueError(f"{m['name']}: the 'ban' variant needs the 'noban' variant")
+        if m.get("ban_at_scoring"):
+            maps, kind = ban_at_scoring(maps, kind, df, people, lows[(m["name"], None)])
         df.insert(0, "model", m["name"])
         df.insert(1, "variant", m["variant"])
         df.insert(2, "checkpoint", m.get("checkpoint", ""))
@@ -418,33 +526,40 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
         fr = full_resolution_metrics(maps, xy, df.picture.to_numpy(), centred=centred, snap=snap, procs=procs)
         df["AUC"], df["sAUC"], df["NSS_raw"] = fr[:, 0], fr[:, 1], fr[:, 2]
         prev = df[["x_prev", "y_prev"]].to_numpy()
-        df["pred_len_top"], df["pred_len_exp"] = predicted_lengths(maps, m["kind"], prev)
+        df["pred_len_top"], df["pred_len_exp"] = predicted_lengths(maps, kind, prev)
         df["person_len"] = np.hypot(*((xy - prev) * IMAGE_SIZE).T) / PPD
-        for gi, g in enumerate(grids):
-            small = resize(maps, g, centred)
+        for g in grids:
+            v = grid_values(maps, kind, g, centred)
             rc = _pixels(xy, (g[1], g[0]))[:, ::-1]
-            x = calibration_input(small, m.get("form", m["kind"]))
-            fk = (m["name"], g)
             if m["variant"] == "noban":
-                floors[fk] = ban_floor(x)
-            elif fk not in floors:
-                raise ValueError(f"{m['name']}: the 'ban' variant needs the 'noban' variant (ban floor)")
-            if use_ban_floor:
-                x = np.maximum(np.where(np.isfinite(x), x, -np.inf), floors[fk]).astype(np.float32)
-            else:  # the maps as they are (Haoze's reproduction); -inf only to the lowest finite value
-                x = np.where(np.isfinite(x), x, x[np.isfinite(x)].min()).astype(np.float32)
-            logp = calibrate(x, rc, trial, df.fold.to_numpy(), fit_fn=fit_fn, procs=procs)
+                lows[(m["name"], g)] = float(v.min())
+                if g == grids[0] and kind != "score":  # uncalibrated: the method's own density
+                    lu = np.log(v)
+                    lcb = np.log(np.stack([cb[g][p] for p in df.picture]))
+                    df["LL_uncal"] = (at_cells(lu, rc) + np.log(g[0] * g[1])) / np.log(2)
+                    df["IG_uncal"] = (at_cells(lu, rc) - at_cells(lcb, rc)) / np.log(2)
+            for f in forms:
+                x = v if f == "std" else np.maximum(v, lows[(m["name"], g)])
+                inputs[(mi, g, f)] = dict(x=x.astype(np.float32), rc=rc, group=trial, fold=df.fold.to_numpy(),
+                                          form=f, fit_fn=fit_fn)
+        if "LL_uncal" not in df:
+            df["LL_uncal"] = df["IG_uncal"] = np.nan
+        loaded.append((mi, df, maps, xy, trial))
+    logps = calibrate_many(inputs, procs=procs)
+    frames = []
+    for mi, df, maps, xy, trial in loaded:
+        for gi, g in enumerate(grids):
+            rc = _pixels(xy, (g[1], g[0]))[:, ::-1]
             lcb = np.log(np.stack([cb[g][p] for p in df.picture]))
-            suf = "" if gi == 0 else f"_{g[0]}x{g[1]}"
-            df["LL_cal" + suf] = (at_cells(logp, rc) + np.log(g[0] * g[1])) / np.log(2)
-            df["IG_cal" + suf] = (at_cells(logp, rc) - at_cells(lcb, rc)) / np.log(2)
-            if gi == 0:
-                frc = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred, snap=snap,
-                                              procs=procs)
-                df["NSS_cal"], df["AUC_density"] = frc[:, 3], frc[:, 4]
-                lu = uncalibrated_log_probs(small, m["kind"]) if m["variant"] == "noban" else None
-                df["LL_uncal"] = np.nan if lu is None else (at_cells(lu, rc) + np.log(g[0] * g[1])) / np.log(2)
-                df["IG_uncal"] = np.nan if lu is None else (at_cells(lu, rc) - at_cells(lcb, rc)) / np.log(2)
+            for f in forms:
+                logp, tag = logps.pop((mi, g, f)), _form_tag(f)
+                suf = f"_{tag}" if gi == 0 else f"_{tag}_{g[0]}x{g[1]}"
+                df["LL_cal" + suf] = (at_cells(logp, rc) + np.log(g[0] * g[1])) / np.log(2)
+                df["IG_cal" + suf] = (at_cells(logp, rc) - at_cells(lcb, rc)) / np.log(2)
+                if gi == 0:
+                    frc = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred,
+                                                  snap=snap, procs=procs)
+                    df["NSS_cal" + suf], df["AUC_density" + suf] = frc[:, 3], frc[:, 4]
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
 
@@ -650,7 +765,8 @@ def trial_means(df: pd.DataFrame, metric: str) -> pd.DataFrame:
     return df.groupby(["model", "variant", "condition", "picture", "target"], as_index=False)[metric].mean()
 
 
-def summary(df: pd.DataFrame, metrics=("AUC", "sAUC", "IG_cal", "NSS_cal", "IG_uncal", "IG_cal_20x32")) -> pd.DataFrame:
+def summary(df: pd.DataFrame, metrics=("AUC", "sAUC", "IG_cal_std", "NSS_cal_std", "IG_uncal", "IG_cal_std_20x32")
+            ) -> pd.DataFrame:
     """Per model x variant x condition: the mean over trials of the per-trial means (Haoze's summary)."""
     out = []
     for m in metrics:
@@ -706,8 +822,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--fixations", required=True, help="COCO-Search18 fixation JSON of the condition (people)")
     ap.add_argument("--condition", required=True, choices=["TP", "TA"])
     ap.add_argument("--model", action="append", default=[],
-                    help="a: NAME:VARIANT:KIND[:FORM]=SRC (variant noban|ban, kind logit|prob|score, FORM the "
-                         "calibration input form, default KIND); b: NAME:VARIANT[:KEY[:TARGET_KEY]]=SRC (KEY the "
+                    help="a: NAME:VARIANT:KIND[:here]=SRC (variant noban|ban, kind logit|prob|score, 'here': the "
+                         "ban is made at scoring from SRC's maps without one); b: NAME:VARIANT[:KEY[:TARGET_KEY]]=SRC (KEY the "
                          "scanpath field, default scanpath_xy; TARGET_KEY the per-step target-map field)")
     ap.add_argument("--checkpoint", action="append", default=[], help="NAME=text: what the model is, per row")
     ap.add_argument("--resize", choices=["centred", "haoze"], default="centred")
@@ -726,8 +842,7 @@ def main(argv: list[str] | None = None) -> None:
         m = {"name": f[0], "variant": f[1], "src": src, "checkpoint": ckpt.get(f[0], "")}
         if a.test == "a":
             m["kind"] = f[2]
-            if len(f) > 3:
-                m["form"] = f[3]
+            m["ban_at_scoring"] = len(f) > 3 and f[3] == "here"
         else:
             if len(f) > 2 and f[2]:
                 m["key"] = f[2]
