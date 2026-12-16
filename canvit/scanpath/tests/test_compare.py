@@ -1,0 +1,133 @@
+"""Synthetic checks of canvit.scanpath.compare (row 42 acceptance check 4): a map peaked at the fixation, a uniform map,
+a shifted map; plus the pieces whose bugs would not show in a summary number."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from canvit.scanpath import compare as C
+
+W, H = C.IMAGE_SIZE
+
+
+def _peak_map(xy, shape=(20, 32), shift_cells=(0, 0)):
+    m = np.zeros(shape)
+    r = min(int(xy[1] * shape[0]) + shift_cells[0], shape[0] - 1)
+    c = min(int(xy[0] * shape[1]) + shift_cells[1], shape[1] - 1)
+    m[r, c] = 1.0
+    return m
+
+
+def test_peaked_uniform_shifted_auc():
+    rng = np.random.default_rng(0)
+    xy = rng.uniform(0.1, 0.9, size=(12, 2))
+    pic = np.arange(12).astype(str)
+    peaked = np.stack([_peak_map(p) for p in xy])
+    shifted = np.stack([_peak_map(p, shift_cells=(0, 4)) for p in xy])
+    uniform = np.ones((12, 20, 32))
+    a_peak = C.full_resolution_metrics(peaked, xy, pic)[:, 0]
+    a_shift = C.full_resolution_metrics(shifted, xy, pic)[:, 0]
+    a_unif = C.full_resolution_metrics(uniform, xy, pic)
+    assert (a_peak > 0.99).all()
+    assert (a_shift < a_peak - 0.1).all()
+    assert np.allclose(a_unif[:, 0], 0.5) and np.allclose(a_unif[:, 1], 0.5)  # all ties
+    assert np.allclose(a_unif[:, 2], 0.0)  # NSS of a constant map
+
+
+def test_uniform_map_has_zero_uncalibrated_information():
+    m = np.ones((5, 40, 64))
+    for kind in ("prob", "logit"):
+        lp = C.uncalibrated_log_probs(m, kind)
+        rc = np.array([[3, 7]] * 5)
+        assert np.allclose((C.at_cells(lp, rc) + np.log(40 * 64)) / np.log(2), 0.0)
+    assert C.uncalibrated_log_probs(m, "score") is None
+
+
+def test_centred_upsampling_keeps_the_cell_centre():
+    m = np.zeros((20, 32))
+    m[2, 2] = 1.0  # cell centre at (131.25, 131.25) px
+    full = C.upsample(m, centred=True)
+    r, c = np.unravel_index(full.argmax(), full.shape)
+    assert abs(c + 0.5 - 131.25) <= 1 and abs(r + 0.5 - 131.25) <= 1
+    full_h = C.upsample(m, centred=False)  # Haoze's zoom aligns the outer cells: the peak moves outward
+    r, c = np.unravel_index(full_h.argmax(), full_h.shape)
+    assert c + 0.5 < 131.25 - 15 and r + 0.5 < 131.25 - 15
+
+
+def test_resize_shrink_is_area_average_and_keeps_mass():
+    m = np.random.default_rng(1).random((3, 80, 128))
+    s = C.resize(m, (40, 64))
+    assert np.allclose(s.sum((1, 2)) * 4, m.sum((1, 2)))
+
+
+def test_own_max_input_scales_exactly_with_w():
+    s = np.random.default_rng(2).normal(size=(4, 20, 32))
+    x1, x4 = C.calibration_input(s, "logit"), C.calibration_input(4 * s, "logit")
+    assert np.allclose(x4, 4 * x1)
+    assert np.allclose(x1.max((1, 2)), 0)
+    p = np.exp(s) / np.exp(s).sum((1, 2), keepdims=True)
+    assert np.allclose(C.calibration_input(p, "prob"), x1)  # a density gives the same input as its logits
+
+
+def test_ban_floor_puts_banned_cells_at_the_bottom():
+    noban = C.calibration_input(np.log(np.random.default_rng(3).random((3, 4, 4))), "logit")
+    ban = noban.copy()
+    ban[:, 0, 0] = -np.inf
+    f = C.ban_floor(noban)
+    x = np.maximum(np.where(np.isfinite(ban), ban, -np.inf), f)
+    assert np.isfinite(x).all() and np.allclose(x[:, 0, 0], f) and f == noban.min()
+
+
+def test_centre_bias_leaves_the_picture_out():
+    people = {("a", "p1.jpg"): {"xy": [np.array([[.5, .5], [.1, .1]])], "subject": [0], "bbox": np.zeros(4),
+                                "correct": [1]},
+              ("a", "p2.jpg"): {"xy": [np.array([[.5, .5], [.9, .9]])], "subject": [0], "bbox": np.zeros(4),
+                                "correct": [1]}}
+    cb = C.centre_bias_loo(people, (40, 64))
+    r1, c1 = np.unravel_index(cb["p1.jpg"].argmax(), (40, 64))
+    assert (r1, c1) == (36, 57)  # p1 is predicted by p2's fixation only (0.9, 0.9)
+    assert np.isclose(cb["p1.jpg"].sum(), 1)
+
+
+def test_scanpath_rows_cut_and_hit_rules():
+    box = np.array([800.0, 500.0, 80.0, 50.0])  # centre (840, 525)
+    xy = np.array([[840, 525], [100, 100], [841, 526]]) / np.array([W, H])  # starts ON the target
+    rows = pd.DataFrame(C.scanpath_rows(xy, box, 3), columns=C.B_COLUMNS)
+    assert rows.hit_point.tolist() == [False, True, False]
+    assert rows.before_point.tolist() == [True, True, False]  # t=3 does not exist
+    assert not rows.exists[2]
+    assert np.isclose(rows.sacc_len_deg[0], np.hypot(740, 425) / C.PPD)
+    assert np.isclose(rows.dist_before_deg[1], np.hypot(740, 425) / C.PPD)
+    assert np.isclose(rows.cos_to_target[1], 1.0, atol=1e-3)
+
+
+def test_picture_folds_fixed_and_shared():
+    f1 = C.picture_folds(["b", "a", "c", "a"])
+    f2 = C.picture_folds(["c", "b", "a"])
+    assert f1 == f2 and set(f1.values()) <= set(range(C.FOLDS))
+
+
+def test_bootstrap_paired_difference_of_identical_rows_is_zero():
+    rng = np.random.default_rng(4)
+    base = pd.DataFrame({"picture": np.repeat(list("abcdef"), 3), "target": "t", "condition": "TP",
+                         "AUC": rng.random(18)})
+    df = pd.concat([base.assign(model="m1", variant="noban"), base.assign(model="m2", variant="noban")])
+    b = C.bootstrap(df, "AUC", ref=("m1", "noban"), n=200)
+    r = b[b.model == "m2"].iloc[0]
+    assert r["diff"] == pytest.approx(0) and r.diff_lo == pytest.approx(0) and r.diff_hi == pytest.approx(0)
+
+
+def test_predicted_lengths_top_and_expected():
+    m = np.full((1, 20, 32), -10.0)
+    m[0, 10, 20] = 10.0  # cell centre (1076.25, 551.25) px
+    prev = np.array([[26.25 / W, 551.25 / H]])  # (26.25, 551.25) px: same row
+    top, exp = C.predicted_lengths(m, "logit", prev)
+    assert np.isclose(top[0], (1076.25 - 26.25) / C.PPD)
+    assert np.isclose(exp[0], top[0], rtol=1e-3)  # almost all mass on the top cell
+    assert np.isnan(C.predicted_lengths(np.abs(m), "score", prev)[1][0])
+
+
+def test_map_peak_hits_negative_map():
+    m = np.full((20, 32), -5.0)
+    m[10, 16] = -1.0  # centre (866.25, 551.25) px
+    assert C.map_peak_hits(m, np.array([840.0, 520.0, 60.0, 60.0])) == (True, True)
+    assert C.map_peak_hits(m, np.array([100.0, 100.0, 50.0, 50.0])) == (False, False)
