@@ -324,12 +324,12 @@ def _nss(flat: np.ndarray, v: float, snap: bool) -> float:
 
 
 def _fr_job(idx: np.ndarray) -> np.ndarray:
-    """[len(idx), 4] AUC, sAUC, NSS on the given map, NSS on the calibrated density, at full resolution."""
+    """[len(idx), 5] AUC, sAUC, NSS on the given map, NSS and AUC on the calibrated density, at full resolution."""
     maps, xy, pic, centred, logp = _FR["maps"], _FR["xy"], _FR["pic"], _FR["centred"], _FR.get("logp")
     snap = _snap if _FR["snap"] else (lambda a: a)
     W, H = IMAGE_SIZE
     px_all = _pixels(xy, IMAGE_SIZE)
-    out = np.full((len(idx), 4), np.nan)
+    out = np.full((len(idx), 5), np.nan)
     for j, i in enumerate(idx):
         full = upsample(_finite_below(maps[i]), centred=centred)
         ranks = snap(full)
@@ -345,13 +345,16 @@ def _fr_job(idx: np.ndarray) -> np.ndarray:
             lf = upsample(logp[i], centred=centred)
             d = np.exp(lf - logsumexp(lf))
             out[j, 3] = _nss(d.ravel(), d[px_all[i, 1], px_all[i, 0]], _FR["snap"])
+            dr = snap(d)
+            pd_ = dr[px_all[i, 1], px_all[i, 0]]
+            out[j, 4] = ((dr < pd_).sum() + 0.5 * (dr == pd_).sum()) / dr.size
     return out
 
 
 def full_resolution_metrics(maps: np.ndarray, xy: np.ndarray, pic: np.ndarray, *, logp: np.ndarray | None = None,
                             centred: bool = True, snap: bool = True, procs: int = 1) -> np.ndarray:
-    """Per fixation [N, 4]: AUC (all pixels as negatives, ties 1/2), sAUC (the fixations on other pictures as
-    negatives), NSS of the map, NSS of the calibrated density ``logp`` (NaN without it); each map upsampled to
+    """Per fixation [N, 5]: AUC (all pixels as negatives, ties 1/2), sAUC (the fixations on other pictures as
+    negatives), NSS of the map, NSS and AUC of the calibrated density ``logp`` (NaN without it); each map upsampled to
     1680 x 1050 (pysaliency / Haoze's ``scores_full_resolution``). ``snap``: _snap before ranking (False = his)."""
     _FR.update(maps=maps, xy=np.asarray(xy, float), pic=np.asarray(pic), centred=centred, logp=logp, snap=snap)
     chunks = np.array_split(np.arange(len(maps)), max(1, procs * 4))
@@ -436,9 +439,9 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
             df["LL_cal" + suf] = (at_cells(logp, rc) + np.log(g[0] * g[1])) / np.log(2)
             df["IG_cal" + suf] = (at_cells(logp, rc) - at_cells(lcb, rc)) / np.log(2)
             if gi == 0:
-                df["NSS_cal"] = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred,
-                                                        snap=snap,
-                                                        procs=procs)[:, 3]
+                frc = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred, snap=snap,
+                                              procs=procs)
+                df["NSS_cal"], df["AUC_density"] = frc[:, 3], frc[:, 4]
                 lu = uncalibrated_log_probs(small, m["kind"]) if m["variant"] == "noban" else None
                 df["LL_uncal"] = np.nan if lu is None else (at_cells(lu, rc) + np.log(g[0] * g[1])) / np.log(2)
                 df["IG_uncal"] = np.nan if lu is None else (at_cells(lu, rc) - at_cells(lcb, rc)) / np.log(2)
@@ -505,7 +508,7 @@ def reference_rows(people: dict, condition: str, *, centred: bool = True, folds:
         df["IG_cal"] = (lp - lcb) / np.log(2)
         fr = full_resolution_metrics(d, xy, base.picture.to_numpy(), logp=np.log(d), centred=centred, snap=snap,
                                      procs=procs)
-        df["AUC"], df["sAUC"], df["NSS_raw"], df["NSS_cal"] = fr[:, 0], fr[:, 1], fr[:, 2], fr[:, 3]
+        df["AUC"], df["sAUC"], df["NSS_raw"], df["NSS_cal"], df["AUC_density"] = fr.T
         out.append(df)
     return pd.concat(out, ignore_index=True)
 

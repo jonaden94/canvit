@@ -131,3 +131,13 @@ def test_map_peak_hits_negative_map():
     m[10, 16] = -1.0  # centre (866.25, 551.25) px
     assert C.map_peak_hits(m, np.array([840.0, 520.0, 60.0, 60.0])) == (True, True)
     assert C.map_peak_hits(m, np.array([100.0, 100.0, 50.0, 50.0])) == (False, False)
+
+
+def test_auc_density_equals_auc_for_a_density():
+    # rising left to right: linear (raw) and log (density) upsampling order the pixels the same way
+    rng = np.random.default_rng(1)
+    d = np.broadcast_to(np.exp(np.linspace(0, 3, 32))[None, None], (3, 20, 32)).copy()
+    d /= d.sum((1, 2), keepdims=True)
+    xy = rng.random((3, 2))
+    fr = C.full_resolution_metrics(d, xy, np.array(["a", "b", "c"]), logp=np.log(d))
+    assert np.allclose(fr[:, 4], fr[:, 0], atol=1e-6)
