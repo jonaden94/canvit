@@ -263,10 +263,12 @@ def centre_bias_loo(people: dict, shape=GRID, bandwidth: float | None = None) ->
 
 
 def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_score: np.ndarray,
-             device: str = "cpu") -> np.ndarray:
+             device: str = "cpu", *, maxiter: int = 1000, init_seed: int | None = None, return_info: bool = False):
     """Our calibration (canvit.scanpath.online.fit_calibration: pysaliency's family, SLSQP, each group weighs one;
     the initial blur pysaliency's 20 px in cells), fitted on (x_fit, rc_fit) and applied to x_score: log p [N, H, W].
-    ``device``: where the maps live during the fit (SLSQP itself runs on the CPU); 'cuda' only in the main process."""
+    ``device``: where the maps live during the fit (SLSQP itself runs on the CPU); 'cuda' only in the main process.
+    ``maxiter``, ``init_seed``: see fit_calibration. ``return_info``: return (log p, fit_info) (SLSQP's nit, status
+    (9 = stopped at maxiter), success, fun, message)."""
     import torch
 
     from canvit.scanpath.online import calibrated_log_probs, fit_calibration
@@ -274,15 +276,20 @@ def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_sco
     blur = 20.0 * x_fit.shape[2] / IMAGE_SIZE[0]
     _, g = np.unique(group_fit, return_inverse=True)
     smp, lo, hi = fit_calibration(torch.from_numpy(x_fit).float().to(device), torch.from_numpy(rc_fit).long().to(device),
-                                  torch.from_numpy(g).to(device), blur_cells=blur)
-    out = [calibrated_log_probs(smp, lo, hi, torch.from_numpy(c).float().to(device)).double().cpu().numpy()
-           for c in np.array_split(x_score, max(1, len(x_score) // 2048))]
-    return np.concatenate(out)
+                                  torch.from_numpy(g).to(device), blur_cells=blur, maxiter=maxiter, init_seed=init_seed)
+    out = np.concatenate([calibrated_log_probs(smp, lo, hi, torch.from_numpy(c).float().to(device)).double().cpu().numpy()
+                          for c in np.array_split(x_score, max(1, len(x_score) // 2048))])
+    return (out, smp.fit_info) if return_info else out
+
+
+def fit_ours_info(x_fit, rc_fit, group_fit, x_score):
+    """fit_ours returning (log p, fit_info): test_a's default, so every fit's SLSQP status lands in the table."""
+    return fit_ours(x_fit, rc_fit, group_fit, x_score, return_info=True)
 
 
 def fit_ours_cuda(x_fit, rc_fit, group_fit, x_score):
     """fit_ours with the maps on the GPU (test_a(..., fit_fn=fit_ours_cuda, fit_procs=1))."""
-    return fit_ours(x_fit, rc_fit, group_fit, x_score, device="cuda")
+    return fit_ours(x_fit, rc_fit, group_fit, x_score, device="cuda", return_info=True)
 
 
 FORMS = ("std", "rank-fix")  # calibration input forms of test_a (PROTOCOL Test A 4; calib/README.md, 2026-12-16)
@@ -345,31 +352,35 @@ def _cal_job(a):
     x, rc, group, fold_of = c["x"], c["rc"], c["group"], c["fold"]
     test = fold_of == fold
     if not test.any():
-        return key, fold, test, None
+        return key, fold, test, None, None
     fit = c["fit_masks"][fold] if c.get("fit_masks") is not None else ~test
     if c["form"] == "rank-fix":
         x = rank_fix(x[fit], rc[fit], x).astype(np.float32)
     elif c["form"] != "std":
         raise ValueError(f"form must be one of {FORMS}, got {c['form']!r}")
-    return key, fold, test, c["fit_fn"](x[fit], rc[fit], group[fit], x[test]).astype(np.float32)
+    r = c["fit_fn"](x[fit], rc[fit], group[fit], x[test])
+    lp, info = r if isinstance(r, tuple) else (r, None)
+    return key, fold, test, lp.astype(np.float32), info
 
 
-def calibrate_many(inputs: dict, *, procs: int = FOLDS, store: str | None = None) -> dict:
+def calibrate_many(inputs: dict, *, procs: int = FOLDS, store: str | None = None, infos: dict | None = None) -> dict:
     """Cross-validated calibrated log densities of several inputs, all fits in one pool (input x fold): every fold's
     maps are transformed by a calibration fitted on the other folds (PROTOCOL Test A 4). ``inputs``: key -> dict(x
     [N, H, W] the values, rc [N, 2] the fixation's (row, col) on the grid, group [N] the averaging unit of the fit,
-    fold [N], form (FORMS; fitted on the fitting rows only), fit_fn, fit_masks: fold -> rows to fit on (None: all
-    rows outside the fold)). ``store``: a file every finished fit is appended to; fits found there are not redone.
-    Returns key -> [N, H, W] log p."""
+    fold [N], form (FORMS; fitted on the fitting rows only), fit_fn (returns log p, or (log p, fit_info)),
+    fit_masks: fold -> rows to fit on (None: all rows outside the fold)). ``store``: a file every finished fit is
+    appended to; fits found there are not redone. ``infos``: filled with (key, fold) -> fit_info (None if the fit_fn
+    gave none, or for a fit stored before 2026-12-17). Returns key -> [N, H, W] log p."""
     done = []
     if store and os.path.exists(store):
         with open(store, "rb") as fh:
             while True:
                 try:
-                    done.append(pickle.load(fh))
+                    r = pickle.load(fh)
                 except (EOFError, pickle.UnpicklingError):
                     break  # a fit cut off while writing is redone
-    have = {(k, f) for k, f, _, _ in done}
+                done.append(tuple(r) + (None,) * (5 - len(r)))  # stores before 2026-12-17 hold no fit_info
+    have = {(k, f) for k, f, *_ in done}
     _CAL.clear()
     _CAL.update(inputs)
     jobs = [(k, int(f)) for k, c in inputs.items() for f in np.unique(c["fold"]) if (k, int(f)) not in have]
@@ -393,9 +404,11 @@ def calibrate_many(inputs: dict, *, procs: int = FOLDS, store: str | None = None
         if fh:
             fh.close()
     out = {k: np.full(c["x"].shape, np.nan, np.float32) for k, c in inputs.items()}
-    for k, _, test, lp in done:
+    for k, f, test, lp, info in done:
         if lp is not None and k in out:
             out[k][test] = lp
+            if infos is not None:
+                infos[(k, int(f))] = info
     return out
 
 
@@ -553,7 +566,7 @@ def _form_tag(form: str) -> str:
     return form.replace("-", "")
 
 
-def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = True, fit_fn: Callable = fit_ours,
+def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = True, fit_fn: Callable = fit_ours_info,
            forms=FORMS, folds: dict[str, int] | None = None, grids=(GRID, GRID_CHECK), snap: bool = True,
            procs: int = 8, fit_procs: int | None = None, fit_n: int | None = None, fit_seed: int = 0,
            store: str | None = None) -> pd.DataFrame:
@@ -618,7 +631,9 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
         if "LL_uncal" not in df:
             df["LL_uncal"] = df["IG_uncal"] = np.nan
         loaded.append((mi, df, maps, xy, trial))
-    logps = calibrate_many(inputs, procs=procs if fit_procs is None else fit_procs, store=store) if inputs else {}
+    infos: dict = {}
+    logps = (calibrate_many(inputs, procs=procs if fit_procs is None else fit_procs, store=store, infos=infos)
+             if inputs else {})
     frames = []
     for mi, df, maps, xy, trial in loaded:
         for gi, g in enumerate(grids):
@@ -629,6 +644,9 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
                 suf = f"_{tag}" if gi == 0 else f"_{tag}_{g[0]}x{g[1]}"
                 df["LL_cal" + suf] = (at_cells(logp, rc) + np.log(g[0] * g[1])) / np.log(2)
                 df["IG_cal" + suf] = (at_cells(logp, rc) - at_cells(lcb, rc)) / np.log(2)
+                fi = {fo: infos.get(((mi, g, f), fo)) or {} for fo in np.unique(df.fold)}  # SLSQP: 9 = hit maxiter
+                df["fit_nit" + suf] = df.fold.map(lambda fo: fi[fo].get("nit", -1)).astype(int)
+                df["fit_status" + suf] = df.fold.map(lambda fo: fi[fo].get("status", -1)).astype(int)
                 if gi == 0:
                     frc = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred,
                                                   snap=snap, procs=procs)

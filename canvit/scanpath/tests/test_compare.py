@@ -215,6 +215,44 @@ def test_test_a_end_to_end_plumbing(tmp_path):
     nb = df[df.variant == "noban"]
     assert nb.IG_cal_std.mean() > 0 and np.isfinite(nb.IG_uncal).all()
     assert df[df.variant == "ban"].IG_uncal.isna().all()
+    assert (df.fit_status_std == -1).all() and (df.fit_nit_rankfix == -1).all()  # the stub reports no info
+
+
+def test_fit_ours_reports_its_status_and_takes_a_random_start():
+    """Default unchanged by return_info; SLSQP's status 9 at the iteration cap; a random start is reproducible and
+    starts elsewhere (2026-12-17, convergence check)."""
+    rng = np.random.default_rng(3)
+    x = rng.random((60, 6, 8)).astype(np.float32)
+    rc = np.stack([rng.integers(0, 6, 60), rng.integers(0, 8, 60)], 1)
+    g = np.arange(60) // 4
+    plain = C.fit_ours(x, rc, g, x[:5])
+    lp, info = C.fit_ours(x, rc, g, x[:5], return_info=True)
+    assert np.array_equal(plain, lp) and {"nit", "status", "success", "fun", "message"} <= set(info)
+    _, cut = C.fit_ours(x, rc, g, x[:5], maxiter=3, return_info=True)
+    assert cut["status"] == 9 and cut["nit"] == 3
+    a = C.fit_ours(x, rc, g, x[:5], maxiter=3, init_seed=1)
+    assert np.array_equal(a, C.fit_ours(x, rc, g, x[:5], maxiter=3, init_seed=1))
+    assert not np.allclose(a, C.fit_ours(x, rc, g, x[:5], maxiter=3))
+
+
+def test_calibrate_many_reads_old_stores_and_reports_fit_info(tmp_path):
+    import pickle
+    x = np.ones((10, 3, 4), np.float32)
+    fold = np.arange(10) % 5
+    lp = np.full((2, 3, 4), -np.log(12), np.float32)
+    with open(tmp_path / "s.pkl", "wb") as fh:  # a store written before fit_info existed: 4-tuples
+        for f in range(5):
+            pickle.dump(("m", f, fold == f, lp), fh)
+
+    def fit_info(x_fit, rc_fit, g, x_score):
+        return np.log(x_score / x_score.sum((1, 2), keepdims=True)), {"nit": 7, "status": 0}
+
+    inp = {"m": dict(x=x, rc=np.zeros((10, 2), int), group=np.arange(10), fold=fold, form="std", fit_fn=fit_info),
+           "n": dict(x=x, rc=np.zeros((10, 2), int), group=np.arange(10), fold=fold, form="std", fit_fn=fit_info)}
+    infos = {}
+    out = C.calibrate_many(inp, procs=1, store=str(tmp_path / "s.pkl"), infos=infos)
+    assert np.isfinite(out["m"]).all() and np.isfinite(out["n"]).all()
+    assert infos[("m", 0)] is None and infos[("n", 3)] == {"nit": 7, "status": 0}
 
 
 def test_fit_subsets_same_rows_whatever_the_order():

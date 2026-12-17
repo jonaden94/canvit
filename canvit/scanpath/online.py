@@ -355,7 +355,8 @@ def _content_box(frac: Tensor, g: int) -> tuple[slice, slice]:
     return r, c
 
 
-def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: float, maxiter: int = 1000):
+def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: float, maxiter: int = 1000,
+                    init_seed: int | None = None):
     """pysaliency's Kümmerer et al. (PNAS 2015) saliency-map conversion, fitted on conditional maps: one
     (map, next fixation) pair per scored fixation instead of pysaliency's (static map, all fixations) per image.
     Everything else is pysaliency's, unchanged (Jonathan 2026-12-07): ``SaliencyMapProcessing`` with its defaults
@@ -364,7 +365,11 @@ def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: 
     ``optimize_saliency_map_conversion`` passes to ``NormalizedSaliencyMapModel``), and the image average
     (each image weighs one; ``average='image'``). ``sal`` [N, H, W] the maps (density per cell, content cells only),
     ``cell_rc`` [N, 2] the next fixation's (row, col), ``image`` [N] image ids, ``blur_cells`` pysaliency's
-    initial blur (20 px) in cells. Returns ``(module, smin, smax)``; the module holds the fitted parameters."""
+    initial blur (20 px) in cells. Returns ``(module, smin, smax)``; the module holds the fitted parameters and
+    ``fit_info`` (SLSQP's nit, status (9 = stopped at maxiter), success, fun = final training loss, message).
+    ``init_seed``: None = pysaliency's start; an int = a random start (convergence check, row 42, 2026-12-17): the
+    nonlinearity's values plus N(0, 2) noise, sorted (stays monotone); centre-bias values U(0.5, 1.5); alpha
+    U(0.3, 0.95); blur times exp(N(0, 0.5))."""
     from pysaliency.saliency_map_conversion_torch import SaliencyMapProcessing, _optimize_saliency_map_processing
     smin, smax = float(sal.min()), float(sal.max())
     x = ((sal - smin) / (smax - smin)).clamp(0, 1).float()
@@ -374,10 +379,20 @@ def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: 
     weight = (1.0 / counts[inv].double()).float()  # image average: the fixations of one image share weight one
     smp = SaliencyMapProcessing(nonlinearity_target="density", nonlinearity_values="logdensity", num_nonlinearity=20,
                                 num_centerbias=12, blur_radius=blur_cells).to(x.device)
+    if init_seed is not None:
+        rng = np.random.default_rng(init_seed)
+        with torch.no_grad():
+            ys, cb = smp.nonlinearity.ys, smp.centerbias.nonlinearity.ys
+            ys.copy_(torch.from_numpy(np.sort(ys.detach().cpu().numpy() + rng.normal(0, 2.0, len(ys)))))
+            cb.copy_(torch.from_numpy(rng.uniform(0.5, 1.5, len(cb))))
+            smp.centerbias.alpha.fill_(float(rng.uniform(0.3, 0.95)))
+            smp.blur.sigma.mul_(float(np.exp(rng.normal(0, 0.5))))
     batch = {"fixation_mask": mask, "weight": weight.to(x.device), "prediction_0000": x}
     with torch.enable_grad():
-        _optimize_saliency_map_processing(smp, [batch], method="SLSQP", maxiter=maxiter,
-                                          minimize_options={"iprint": 0, "disp": False})
+        res = _optimize_saliency_map_processing(smp, [batch], method="SLSQP", maxiter=maxiter,
+                                                minimize_options={"iprint": 0, "disp": False})
+    smp.fit_info = {"nit": int(res.nit), "status": int(res.status), "success": bool(res.success),
+                    "fun": float(res.fun), "message": str(res.message)}
     smp.eval()
     return smp, smin, smax
 
