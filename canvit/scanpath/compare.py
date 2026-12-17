@@ -16,9 +16,11 @@ can reproduce his rows.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
+import pickle
 import tarfile
 import zipfile
 from collections import defaultdict
@@ -303,6 +305,37 @@ def rank_fix(x_fit: np.ndarray, rc_fit: np.ndarray, x: np.ndarray) -> np.ndarray
     return np.interp(rank(x), pts, np.linspace(0, 1, 20))
 
 
+def fit_subsets(df: pd.DataFrame, n: int, seed: int = 0) -> dict[int, np.ndarray]:
+    """Fold -> bool mask [N] of the n fixations the calibration for that held-out fold is fitted on, drawn from the
+    rows outside the fold (canvit_manager 2026-12-17; scoring/README.md). Drawn from the row keys (target, picture,
+    person position, k) with a keyed hash, so every method of a condition gets the same fixations whatever its row
+    order; spread over trials in proportion to their rows (largest-remainder quotas, ties by trial name), at random
+    within a trial. A fold with at most n training rows uses them all."""
+    keys = (df.target + "/" + df.picture + "/" + df.person_idx.astype(str) + "/" + df.k.astype(str)).to_numpy()
+    trial = (df.target + "/" + df.picture).to_numpy()
+    fold = df.fold.to_numpy()
+    out = {}
+    for f in np.unique(fold):
+        train = fold != f
+        if train.sum() <= n:
+            out[int(f)] = train
+            continue
+        u = np.array([int(hashlib.md5(f"{seed}/{f}/{k}".encode()).hexdigest()[:13], 16) for k in keys])
+        ids, inv, cnt = np.unique(trial[train], return_inverse=True, return_counts=True)
+        q = cnt * n / train.sum()
+        take = np.floor(q).astype(int)
+        rest = n - take.sum()
+        order = np.lexsort((ids, -(q - take)))  # largest remainder first, ties by trial name
+        take[order[:rest]] += 1
+        rows = np.flatnonzero(train)
+        mask = np.zeros(len(df), bool)
+        for t in range(len(ids)):
+            r = rows[inv == t]
+            mask[r[np.argsort(u[r])[:take[t]]]] = True
+        out[int(f)] = mask
+    return out
+
+
 _CAL: dict = {}  # filled before a pool forks: the workers read it, nothing is pickled
 
 
@@ -312,30 +345,56 @@ def _cal_job(a):
     x, rc, group, fold_of = c["x"], c["rc"], c["group"], c["fold"]
     test = fold_of == fold
     if not test.any():
-        return key, test, None
+        return key, fold, test, None
+    fit = c["fit_masks"][fold] if c.get("fit_masks") is not None else ~test
     if c["form"] == "rank-fix":
-        x = rank_fix(x[~test], rc[~test], x).astype(np.float32)
+        x = rank_fix(x[fit], rc[fit], x).astype(np.float32)
     elif c["form"] != "std":
         raise ValueError(f"form must be one of {FORMS}, got {c['form']!r}")
-    return key, test, c["fit_fn"](x[~test], rc[~test], group[~test], x[test])
+    return key, fold, test, c["fit_fn"](x[fit], rc[fit], group[fit], x[test]).astype(np.float32)
 
 
-def calibrate_many(inputs: dict, *, procs: int = FOLDS) -> dict:
+def calibrate_many(inputs: dict, *, procs: int = FOLDS, store: str | None = None) -> dict:
     """Cross-validated calibrated log densities of several inputs, all fits in one pool (input x fold): every fold's
     maps are transformed by a calibration fitted on the other folds (PROTOCOL Test A 4). ``inputs``: key -> dict(x
     [N, H, W] the values, rc [N, 2] the fixation's (row, col) on the grid, group [N] the averaging unit of the fit,
-    fold [N], form (FORMS; fitted on the fitting folds only), fit_fn). Returns key -> [N, H, W] log p."""
+    fold [N], form (FORMS; fitted on the fitting rows only), fit_fn, fit_masks: fold -> rows to fit on (None: all
+    rows outside the fold)). ``store``: a file every finished fit is appended to; fits found there are not redone.
+    Returns key -> [N, H, W] log p."""
+    done = []
+    if store and os.path.exists(store):
+        with open(store, "rb") as fh:
+            while True:
+                try:
+                    done.append(pickle.load(fh))
+                except (EOFError, pickle.UnpicklingError):
+                    break  # a fit cut off while writing is redone
+    have = {(k, f) for k, f, _, _ in done}
     _CAL.clear()
     _CAL.update(inputs)
-    jobs = [(k, f) for k, c in inputs.items() for f in np.unique(c["fold"])]
-    if procs > 1:
-        with Pool(min(procs, len(jobs))) as pool:
-            res = pool.map(_cal_job, jobs, chunksize=1)
-    else:
-        res = [_cal_job(j) for j in jobs]
-    out = {k: np.full(c["x"].shape, np.nan) for k, c in inputs.items()}
-    for k, test, lp in res:
-        if lp is not None:
+    jobs = [(k, int(f)) for k, c in inputs.items() for f in np.unique(c["fold"]) if (k, int(f)) not in have]
+    fh = open(store, "ab") if store else None
+    try:
+        if procs > 1 and len(jobs) > 1:
+            with Pool(min(procs, len(jobs))) as pool:
+                for r in pool.imap_unordered(_cal_job, jobs, chunksize=1):
+                    done.append(r)
+                    if fh:
+                        pickle.dump(r, fh)
+                        fh.flush()
+        else:
+            for j in jobs:
+                r = _cal_job(j)
+                done.append(r)
+                if fh:
+                    pickle.dump(r, fh)
+                    fh.flush()
+    finally:
+        if fh:
+            fh.close()
+    out = {k: np.full(c["x"].shape, np.nan, np.float32) for k, c in inputs.items()}
+    for k, _, test, lp in done:
+        if lp is not None and k in out:
             out[k][test] = lp
     return out
 
@@ -496,7 +555,8 @@ def _form_tag(form: str) -> str:
 
 def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = True, fit_fn: Callable = fit_ours,
            forms=FORMS, folds: dict[str, int] | None = None, grids=(GRID, GRID_CHECK), snap: bool = True,
-           procs: int = 8, fit_procs: int | None = None) -> pd.DataFrame:
+           procs: int = 8, fit_procs: int | None = None, fit_n: int | None = None, fit_seed: int = 0,
+           store: str | None = None) -> pd.DataFrame:
     """Test A table for ``models``: dicts with name, variant ('noban' / 'ban'), kind (KINDS), src (folder, tar,
     ``x.tar:PREFIX`` or ``x.zip:PREFIX``), checkpoint (text), ban_at_scoring (variant 'ban' made here from the maps
     without a ban: ban_at_scoring), logpix (added to 'logit' maps; default: the zip's logpix.npy).
@@ -506,7 +566,9 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
     cells first set to the lowest value of the method's maps without the ban (canvit_manager 2026-12-16).
     A 'ban' variant needs the same model's 'noban' variant in the list.
     ``folds``: picture -> fold (default: picture_folds of the condition's pictures). ``forms=()``: no fits (AUC,
-    sAUC, uncalibrated only). ``fit_procs``: processes for the fits (1 for a GPU fit_fn).
+    sAUC, uncalibrated only). ``fit_procs``: processes for the fits (1 for a GPU fit_fn). ``fit_n``: each fold's
+    calibration is fitted on fit_subsets(n, seed) of the other folds' fixations (None: all). ``store``: see
+    calibrate_many (a restart skips finished fits).
     NSS_raw (NSS of the raw map) is kept only to reproduce other people's tables: it changes with how peaked a map is,
     so it is NOT for reporting; report NSS_cal_f."""
     folds = folds or picture_folds([p for _, p in people])
@@ -531,6 +593,7 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
         df.insert(2, "checkpoint", m.get("checkpoint", ""))
         df.insert(3, "condition", condition)
         df["fold"] = df.picture.map(folds).astype(int)
+        subsets = fit_subsets(df, fit_n, fit_seed) if fit_n and forms else None
         xy = df[["x", "y"]].to_numpy()
         trial = (df.target + "/" + df.picture).to_numpy()
         fr = full_resolution_metrics(maps, xy, df.picture.to_numpy(), centred=centred, snap=snap, procs=procs)
@@ -551,11 +614,11 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
             for f in forms:
                 x = v if f == "std" else np.maximum(v, lows[(m["name"], g)])
                 inputs[(mi, g, f)] = dict(x=x.astype(np.float32), rc=rc, group=trial, fold=df.fold.to_numpy(),
-                                          form=f, fit_fn=fit_fn)
+                                          form=f, fit_fn=fit_fn, fit_masks=subsets)
         if "LL_uncal" not in df:
             df["LL_uncal"] = df["IG_uncal"] = np.nan
         loaded.append((mi, df, maps, xy, trial))
-    logps = calibrate_many(inputs, procs=procs if fit_procs is None else fit_procs) if inputs else {}
+    logps = calibrate_many(inputs, procs=procs if fit_procs is None else fit_procs, store=store) if inputs else {}
     frames = []
     for mi, df, maps, xy, trial in loaded:
         for gi, g in enumerate(grids):

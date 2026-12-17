@@ -204,3 +204,38 @@ def test_test_a_end_to_end_plumbing(tmp_path):
     nb = df[df.variant == "noban"]
     assert nb.IG_cal_std.mean() > 0 and np.isfinite(nb.IG_uncal).all()
     assert df[df.variant == "ban"].IG_uncal.isna().all()
+
+
+def test_fit_subsets_same_rows_whatever_the_order():
+    rng = np.random.default_rng(6)
+    n = 400
+    df = pd.DataFrame({"target": "cup", "picture": [f"{i % 40:03d}.jpg" for i in range(n)],
+                       "person_idx": rng.integers(0, 10, n), "k": np.arange(n)})
+    df["fold"] = df.picture.str[:3].astype(int) % 5
+    a = C.fit_subsets(df, 100)
+    perm = rng.permutation(n)
+    b = C.fit_subsets(df.iloc[perm].reset_index(drop=True), 100)
+    for f in range(5):
+        assert a[f].sum() == 100 and not (a[f] & (df.fold.to_numpy() == f)).any()
+        assert np.array_equal(a[f][perm], b[f])
+        assert df[a[f]].picture.nunique() == 32  # every training picture gets its share
+    assert not np.array_equal(a[0], C.fit_subsets(df, 100, seed=1)[0])
+
+
+def test_calibrate_many_resumes_from_its_store(tmp_path):
+    rng = np.random.default_rng(7)
+    x = rng.random((20, 3, 4)).astype(np.float32)
+    rc = np.zeros((20, 2), int)
+    fold = np.arange(20) % 5
+
+    def fit_a(x_fit, rc_fit, g, x_score):
+        return np.log(x_score / x_score.sum((1, 2), keepdims=True))
+
+    def fit_fail(*a):
+        raise AssertionError("refitted a stored fit")
+
+    inp = {"m": dict(x=x, rc=rc, group=np.arange(20), fold=fold, form="std", fit_fn=fit_a)}
+    first = C.calibrate_many(inp, procs=1, store=str(tmp_path / "s.pkl"))
+    inp["m"]["fit_fn"] = fit_fail
+    again = C.calibrate_many(inp, procs=1, store=str(tmp_path / "s.pkl"))
+    assert np.array_equal(first["m"], again["m"]) and np.isfinite(again["m"]).all()
