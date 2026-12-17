@@ -282,9 +282,10 @@ def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_sco
     return (out, smp.fit_info) if return_info else out
 
 
-def fit_ours_info(x_fit, rc_fit, group_fit, x_score):
-    """fit_ours returning (log p, fit_info): test_a's default, so every fit's SLSQP status lands in the table."""
-    return fit_ours(x_fit, rc_fit, group_fit, x_score, return_info=True)
+def fit_ours_info(x_fit, rc_fit, group_fit, x_score, init_seed: int | None = None):
+    """fit_ours returning (log p, fit_info): test_a's default, so every fit's SLSQP status lands in the table.
+    ``init_seed``: a random start (bind it with functools.partial for test_a's fit_fn)."""
+    return fit_ours(x_fit, rc_fit, group_fit, x_score, init_seed=init_seed, return_info=True)
 
 
 def fit_ours_cuda(x_fit, rc_fit, group_fit, x_score):
@@ -647,6 +648,7 @@ def test_a(models: list[dict], people: dict, condition: str, *, centred: bool = 
                 fi = {fo: infos.get(((mi, g, f), fo)) or {} for fo in np.unique(df.fold)}  # SLSQP: 9 = hit maxiter
                 df["fit_nit" + suf] = df.fold.map(lambda fo: fi[fo].get("nit", -1)).astype(int)
                 df["fit_status" + suf] = df.fold.map(lambda fo: fi[fo].get("status", -1)).astype(int)
+                df["fit_loss" + suf] = df.fold.map(lambda fo: fi[fo].get("fun", np.nan)).astype(float)
                 if gi == 0:
                     frc = full_resolution_metrics(maps, xy, df.picture.to_numpy(), logp=logp, centred=centred,
                                                   snap=snap, procs=procs)

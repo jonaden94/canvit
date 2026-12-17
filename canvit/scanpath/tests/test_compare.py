@@ -216,6 +216,7 @@ def test_test_a_end_to_end_plumbing(tmp_path):
     assert nb.IG_cal_std.mean() > 0 and np.isfinite(nb.IG_uncal).all()
     assert df[df.variant == "ban"].IG_uncal.isna().all()
     assert (df.fit_status_std == -1).all() and (df.fit_nit_rankfix == -1).all()  # the stub reports no info
+    assert df.fit_loss_std.isna().all()
 
 
 def test_fit_ours_reports_its_status_and_takes_a_random_start():
