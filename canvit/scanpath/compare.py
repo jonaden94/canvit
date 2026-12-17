@@ -756,11 +756,12 @@ def test_b(models: list[dict], people: dict, condition: str, n_sacc: int = 6) ->
     [K, T, h, w]), for map_peak_point / map_peak_cell at step t = whether the map known before saccade t has its peak
     in the box (PROTOCOL Test B 4b; a peak outside the display counts as not in the box), NaN without one (sampled
     scanpaths); target_lag: index of that map = t - target_lag (c1's target_map[g] is the map after fixation g: lag 1); checkpoint) and for the people of the fixation file (model 'people', one scanpath per
-    person, with 'correct'). Rollouts of a record are rows with rollout 0, 1, ...
+    person, with 'correct'). Rollouts of a record are rows with rollout 0, 1, ... Instead of src, ``records``: the
+    records themselves (e.g. sampled_records of our sampled.npz). ``people=None``: no people rows.
     Target-directedness (PROTOCOL Test B 4) is computed from it: directedness()."""
     rows = []
     for m in models:
-        for rec in iter_records(m["src"]):
+        for rec in (m["records"] if "records" in m else iter_records(m["src"])):
             target, pic = trial_key(rec)
             sp = np.asarray(rec[m.get("key", "scanpath_xy")], float)
             sp = sp[None] if sp.ndim == 2 else sp
@@ -784,7 +785,7 @@ def test_b(models: list[dict], people: dict, condition: str, n_sacc: int = 6) ->
                             pt = ce = False
                         peak = (pt, ce)
                     rows.append((m["name"], m["variant"], m.get("checkpoint", ""), pic, target, -1, r, 1, *row, *peak))
-    for (target, pic), t in people.items():
+    for (target, pic), t in (people or {}).items():
         for s, xy in enumerate(t["xy"]):
             for row in scanpath_rows(xy, t["bbox"], n_sacc):
                 rows.append(("people", "", "", pic, target, t["subject"][s], 0, t["correct"][s], *row, np.nan, np.nan))
@@ -792,6 +793,15 @@ def test_b(models: list[dict], people: dict, condition: str, n_sacc: int = 6) ->
                                      "correct", *B_COLUMNS, "map_peak_point", "map_peak_cell"])
     df.insert(3, "condition", condition)
     return df
+
+
+def sampled_records(path: str, condition: str):
+    """Trial records of one condition from c1's ``<model>_<cue>_sampled.npz`` (scanpath_xy [n, R, L, 2], bbox, task,
+    name, condition), for test_b(records=...)."""
+    z = np.load(path, allow_pickle=False)
+    for i in np.flatnonzero(z["condition"] == condition):
+        yield {"scanpath_xy": z["scanpath_xy"][i], "bbox": z["bbox"][i], "target_category": str(z["task"][i]),
+               "image_path": str(z["name"][i])}
 
 
 def directedness(df: pd.DataFrame, rule: str = "cell") -> pd.DataFrame:

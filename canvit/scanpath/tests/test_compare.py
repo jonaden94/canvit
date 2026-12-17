@@ -100,6 +100,17 @@ def test_scanpath_rows_cut_and_hit_rules():
     assert np.isclose(rows.cos_to_target[1], 1.0, atol=1e-3)
 
 
+def test_test_b_from_sampled_npz_records(tmp_path):
+    xy = np.array([[[.5, .5], [.1, .1], [.9, .9]], [[.5, .5], [.2, .2], [-1, -1]]], np.float32)  # 2 rollouts
+    np.savez(tmp_path / "s.npz", scanpath_xy=np.stack([xy, xy]), bbox=np.array([[0, 0, 300, 200], [0, 0, 1, 1.]]),
+             task=np.array(["cup", "cup"]), name=np.array(["a.jpg", "b.jpg"]), condition=np.array(["TP", "TA"]))
+    m = {"name": "m", "variant": "sampled", "records": C.sampled_records(str(tmp_path / "s.npz"), "TP")}
+    df = C.test_b([m], None, "TP", n_sacc=2)
+    assert len(df) == 4 and set(df.picture) == {"a.jpg"} and (df.model == "m").all()
+    assert df[df.rollout == 0].hit_point.tolist() == [True, False]  # (168, 105) is in the box, (1512, 945) not
+    assert df[df.rollout == 1].exists.tolist() == [True, False]  # the -1 padding ends the path
+
+
 def test_picture_folds_fixed_and_shared():
     f1 = C.picture_folds(["b", "a", "c", "a"])
     f2 = C.picture_folds(["c", "b", "a"])
