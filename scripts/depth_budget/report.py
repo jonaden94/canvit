@@ -89,7 +89,8 @@ class Run:
         return float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
 
     def label(self):
-        return f"{ARM_LABEL.get(self.arm, self.arm)} @ {self.step // 1000}k"
+        pol = {"c2f": "", "random": " [full, then random]", "randall": " [all random]"}[self.policy]
+        return f"{ARM_LABEL.get(self.arm, self.arm)} @ {self.step // 1000}k{pol}"
 
 
 def fmt(m, se, metric):
@@ -374,17 +375,19 @@ def fig_shapes(runs: list[Run], metric: str, out: Path, tag: str) -> pd.DataFram
                         rows.append(dict(model=r.label(), arm=r.arm, budget=b, glimpses=n, shape=sh,
                                          schedule=S.key(s), mean=r.mean(s, metric), delta_vs_flat=d, se=se))
             data[(r.label(), b)] = M
-            lim = max(lim, np.nanmax(np.abs(M)) if np.isfinite(M).any() else 0)
+    scale = 1.0 if metric == "top1" else 100.0  # cells and colour bar in the same units
+    vals = np.concatenate([m.ravel() for m in data.values()]) * scale
+    lim = max(lim, np.nanpercentile(np.abs(vals), 95))  # one extreme cell must not wash out the rest
     norm = TwoSlopeNorm(0, -lim, lim)
     for i, r in enumerate(runs):
         for j, b in enumerate(S.BUDGETS):
             ax = axs[i][j]
             M = data[(r.label(), b)]
-            im = ax.imshow(M, cmap=DIVERGE.reversed(), norm=norm, aspect="auto")
+            im = ax.imshow(M * scale, cmap=DIVERGE.reversed(), norm=norm, aspect="auto")
             for a in range(M.shape[0]):
                 for c in range(M.shape[1]):
                     if np.isfinite(M[a, c]):
-                        ax.text(c, a, f"{M[a, c]:+.1f}" if metric == "top1" else f"{M[a, c] * 100:+.1f}",
+                        ax.text(c, a, f"{M[a, c] * scale:+.1f}",
                                 ha="center", va="center", fontsize=6.5, color=TEXT)
             ax.set_xticks(range(len(ns)), ns)
             ax.set_yticks(range(len(S.SHAPES)), S.SHAPES if j == 0 else [])
@@ -395,7 +398,7 @@ def fig_shapes(runs: list[Run], metric: str, out: Path, tag: str) -> pd.DataFram
                 ax.set_xlabel("glimpses")
             if j == 0:
                 ax.set_ylabel(r.label(), fontsize=7)
-    cb = fig.colorbar(im, ax=axs, shrink=0.6, pad=0.02)
+    cb = fig.colorbar(im, ax=axs, shrink=0.6, pad=0.02, extend="both")
     cb.set_label(f"{METRICS[metric]} − flat" + ("" if metric == "top1" else " (×100)"))
     fig.suptitle("Shape of the depth profile vs flat, same glimpses and budget (blue = better than flat)",
                  fontsize=9, color=TEXT2)
@@ -543,6 +546,7 @@ def main():
     late_runs = [latest[k] for k in ARMS if k in latest and latest[k].step != matched_step]
     refs = [r for r in c2f if r.arm not in ARMS and r.step == matched_step]
     rnd = sorted([r for r in runs if r.policy == "random" and r.arm in ARMS], key=lambda r: ARMS.index(r.arm))
+    rall = sorted([r for r in runs if r.policy == "randall" and r.arm in ARMS], key=lambda r: ARMS.index(r.arm))
     print("main:", [r.label() for r in main_runs], "| latest:", [r.label() for r in late_runs],
           "| refs:", [r.label() for r in refs], "| random:", [r.label() for r in rnd])
 
@@ -600,6 +604,12 @@ def main():
                 [pd.DataFrame([dict(model=r.label(), glimpses=n, position=t + 1, gain_per_4_blocks=f[0][t],
                                     se=f[1][t], r2=f[2]) for t in range(n)])
                  for r in late_runs for n in (2, 3, 4) if (f := position_fit(r, metric, n)) is not None])
+        if rall:  # control: first glimpse NOT the full scene
+            tables[f"position_allrandom_{metric}"] = fig_position(rall, metric, F, "M_allrandom")
+            fig_frontier(rall, metric, F, "M_allrandom")
+            df = fig_ranking(rall, metric, 48, F, "M_allrandom")
+            if df is not None:
+                tables[f"ranking_allrandom_B48_{metric}"] = df
     if main_runs:
         tables["early_exit"] = fig_early_exit(main_runs, F, "I")
 
@@ -622,11 +632,12 @@ def main():
         if not df.empty:
             md.append(md_table(df, ["arm", "budget", "kind", "schedule", "mean", "se", "delta_vs_best_uniform"],
                                ".2f" if metric == "top1" else ".4f"))
-        md.append(f"\n## Value of depth by glimpse position, {METRICS[metric]} (gain per +4 blocks)\n")
-        df = tables.get(f"position_{metric}", pd.DataFrame())
-        if not df.empty:
-            md.append(md_table(df, ["arm", "glimpses", "position", "gain_per_4_blocks", "se", "r2"],
-                               ".2f" if metric == "top1" else ".4f"))
+        for t, what in (("position", "coarse-to-fine"), ("position_allrandom", "all glimpses random")):
+            df = tables.get(f"{t}_{metric}", pd.DataFrame())
+            if not df.empty:
+                md.append(f"\n## Value of depth by glimpse position ({what}), {METRICS[metric]}, gain per +4 blocks\n")
+                md.append(md_table(df, ["arm", "glimpses", "position", "gain_per_4_blocks", "se", "r2"],
+                                   ".2f" if metric == "top1" else ".4f"))
         df = tables.get(f"mixed_vs_flat_{metric}", pd.DataFrame())
         if not df.empty:
             g = df.groupby(["arm", "budget"]).delta_vs_flat.agg(["median", "mean", "min", "max", "count"]).reset_index()
