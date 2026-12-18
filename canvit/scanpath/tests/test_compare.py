@@ -162,6 +162,9 @@ def test_rank_fix_ignores_any_global_monotone_change():
     for g in (np.log, np.sqrt, lambda v: v ** 3):
         assert np.array_equal(a, C.rank_fix(g(x[:8]), rc[:8], g(x)))
     assert a.min() >= 0 and a.max() <= 1
+    b = C.rank_fix(x[:8], rc[:8], x, n_points=40)  # the curve-size test (row 42, 2026-12-18)
+    assert np.array_equal(b, C.rank_fix(np.log(x[:8]), rc[:8], np.log(x), n_points=40))
+    assert b.min() >= 0 and b.max() <= 1
 
 
 def _people_and_records(tmp_path, n_pic=10, h=5, w=8):

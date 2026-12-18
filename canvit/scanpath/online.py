@@ -356,7 +356,7 @@ def _content_box(frac: Tensor, g: int) -> tuple[slice, slice]:
 
 
 def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: float, maxiter: int = 1000,
-                    init_seed: int | None = None):
+                    init_seed: int | None = None, num_nonlinearity: int = 20):
     """pysaliency's Kümmerer et al. (PNAS 2015) saliency-map conversion, fitted on conditional maps: one
     (map, next fixation) pair per scored fixation instead of pysaliency's (static map, all fixations) per image.
     Everything else is pysaliency's, unchanged (Jonathan 2026-12-07): ``SaliencyMapProcessing`` with its defaults
@@ -369,7 +369,8 @@ def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: 
     ``fit_info`` (SLSQP's nit, status (9 = stopped at maxiter), success, fun = final training loss, message).
     ``init_seed``: None = pysaliency's start; an int = a random start (convergence check, row 42, 2026-12-17): the
     nonlinearity's values plus N(0, 2) noise, sorted (stays monotone); centre-bias values U(0.5, 1.5); alpha
-    U(0.3, 0.95); blur times exp(N(0, 0.5))."""
+    U(0.3, 0.95); blur times exp(N(0, 0.5)). ``num_nonlinearity``: points of the monotone curve (pysaliency's 20;
+    other values only for the curve-size test, row 42, 2026-12-18)."""
     from pysaliency.saliency_map_conversion_torch import SaliencyMapProcessing, _optimize_saliency_map_processing
     smin, smax = float(sal.min()), float(sal.max())
     x = ((sal - smin) / (smax - smin)).clamp(0, 1).float()
@@ -377,8 +378,8 @@ def fit_calibration(sal: Tensor, cell_rc: Tensor, image: Tensor, *, blur_cells: 
     mask[torch.arange(len(x)), cell_rc[:, 0], cell_rc[:, 1]] = 1.0
     _, inv, counts = torch.unique(image, return_inverse=True, return_counts=True)
     weight = (1.0 / counts[inv].double()).float()  # image average: the fixations of one image share weight one
-    smp = SaliencyMapProcessing(nonlinearity_target="density", nonlinearity_values="logdensity", num_nonlinearity=20,
-                                num_centerbias=12, blur_radius=blur_cells).to(x.device)
+    smp = SaliencyMapProcessing(nonlinearity_target="density", nonlinearity_values="logdensity",
+                                num_nonlinearity=num_nonlinearity, num_centerbias=12, blur_radius=blur_cells).to(x.device)
     if init_seed is not None:
         rng = np.random.default_rng(init_seed)
         with torch.no_grad():

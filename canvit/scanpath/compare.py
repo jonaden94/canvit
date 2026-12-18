@@ -263,12 +263,13 @@ def centre_bias_loo(people: dict, shape=GRID, bandwidth: float | None = None) ->
 
 
 def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_score: np.ndarray,
-             device: str = "cpu", *, maxiter: int = 1000, init_seed: int | None = None, return_info: bool = False):
+             device: str = "cpu", *, maxiter: int = 1000, init_seed: int | None = None, return_info: bool = False,
+             num_nonlinearity: int = 20):
     """Our calibration (canvit.scanpath.online.fit_calibration: pysaliency's family, SLSQP, each group weighs one;
     the initial blur pysaliency's 20 px in cells), fitted on (x_fit, rc_fit) and applied to x_score: log p [N, H, W].
     ``device``: where the maps live during the fit (SLSQP itself runs on the CPU); 'cuda' only in the main process.
-    ``maxiter``, ``init_seed``: see fit_calibration. ``return_info``: return (log p, fit_info) (SLSQP's nit, status
-    (9 = stopped at maxiter), success, fun, message)."""
+    ``maxiter``, ``init_seed``, ``num_nonlinearity``: see fit_calibration. ``return_info``: return (log p, fit_info)
+    (SLSQP's nit, status (9 = stopped at maxiter), success, fun, message)."""
     import torch
 
     from canvit.scanpath.online import calibrated_log_probs, fit_calibration
@@ -276,7 +277,8 @@ def fit_ours(x_fit: np.ndarray, rc_fit: np.ndarray, group_fit: np.ndarray, x_sco
     blur = 20.0 * x_fit.shape[2] / IMAGE_SIZE[0]
     _, g = np.unique(group_fit, return_inverse=True)
     smp, lo, hi = fit_calibration(torch.from_numpy(x_fit).float().to(device), torch.from_numpy(rc_fit).long().to(device),
-                                  torch.from_numpy(g).to(device), blur_cells=blur, maxiter=maxiter, init_seed=init_seed)
+                                  torch.from_numpy(g).to(device), blur_cells=blur, maxiter=maxiter, init_seed=init_seed,
+                                  num_nonlinearity=num_nonlinearity)
     out = np.concatenate([calibrated_log_probs(smp, lo, hi, torch.from_numpy(c).float().to(device)).double().cpu().numpy()
                           for c in np.array_split(x_score, max(1, len(x_score) // 2048))])
     return (out, smp.fit_info) if return_info else out
@@ -296,21 +298,24 @@ def fit_ours_cuda(x_fit, rc_fit, group_fit, x_score):
 FORMS = ("std", "rank-fix")  # calibration input forms of test_a (PROTOCOL Test A 4; calib/README.md, 2026-12-16)
 
 
-def rank_fix(x_fit: np.ndarray, rc_fit: np.ndarray, x: np.ndarray) -> np.ndarray:
+def rank_fix(x_fit: np.ndarray, rc_fit: np.ndarray, x: np.ndarray, n_points: int = 20) -> np.ndarray:
     """The 'rank-fix' input form, fitted on (x_fit, rc_fit) and applied to x: each value -> its quantile among all
-    cells of the fitting maps (global, not per map), then a piecewise-linear remap so that the calibrator's 20 equally
-    spaced curve points fall on 10 quantiles of all cells and 10 quantiles of the values at the fixations (both in
-    rank space). Unchanged by any monotone change of all values together (calib/README.md, last section)."""
+    cells of the fitting maps (global, not per map), then a piecewise-linear remap so that the calibrator's
+    ``n_points`` (20) equally spaced curve points fall on n/2 quantiles of all cells and n/2 quantiles of the values at
+    the fixations (both in rank space). Unchanged by any monotone change of all values together (calib/README.md, last
+    section). ``n_points`` must equal the calibrator's num_nonlinearity."""
+    assert n_points % 2 == 0, n_points
+    half = n_points // 2
     srt = np.sort(np.asarray(x_fit, np.float64).ravel())
 
     def rank(v):
         return np.searchsorted(srt, v, side="right") / len(srt)
 
-    pts = np.sort(np.concatenate([np.linspace(0, 1, 10), np.quantile(rank(at_cells(x_fit, rc_fit)),
-                                                                     np.linspace(0, 1, 10))]))
-    pts = np.maximum.accumulate(pts + np.arange(20) * 1e-9)  # strictly increasing
+    pts = np.sort(np.concatenate([np.linspace(0, 1, half), np.quantile(rank(at_cells(x_fit, rc_fit)),
+                                                                       np.linspace(0, 1, half))]))
+    pts = np.maximum.accumulate(pts + np.arange(n_points) * 1e-9)  # strictly increasing
     pts = (pts - pts[0]) / (pts[-1] - pts[0])
-    return np.interp(rank(x), pts, np.linspace(0, 1, 20))
+    return np.interp(rank(x), pts, np.linspace(0, 1, n_points))
 
 
 def fit_subsets(df: pd.DataFrame, n: int, seed: int = 0) -> dict[int, np.ndarray]:
