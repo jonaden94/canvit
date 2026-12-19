@@ -63,6 +63,9 @@
 #   | exp52a (row 28, c3, Jonathan 2026-12-11 via canvit_manager: = cosmap-distill-nocond-centred (run 7) on the
 #   release basic-v6 = basic-v5 + scene-fitting hard negatives, sampler_defaults hard_absent_share 0.9 from its
 #   meta.json; run name exp52a-v6-sSEED; MAX_STEPS=40000; record canvit_claude/get_datasets/basic-v6/)
+#   | exp52a-adaln (row 43, c3, Jonathan 2026-12-19 via canvit_manager: = exp52a (run 7's recipe on basic-v6) with the
+#   backbone conditioned through AdaLN only (--cfg.prompt.adaln, no prompt tokens); run name exp52a-adaln-v6-sSEED;
+#   MAX_STEPS=40000; record canvit_claude/canvit/search/adaln_only_v6/)
 # Submit: [ARM=...] SEED=1 TRAIN_COMMIT=<sha> [QOS=2h] bash slurm/runs/exp51_cosine_map/exp51.sh
 # PRINT_ARGS=1 SEED=1 bash ... -> print EXTRA_ARGS and exit (the smoke runs these, plus its overrides)
 set -euo pipefail
@@ -145,6 +148,7 @@ case $ARM in
   exp52c-top-cos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_cos --rl.presence-reward add --rl.presence-reward-form logit" ;;
   exp52c-top-nocos-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --cfg.presence-readout top_nocos --rl.presence-reward add --rl.presence-reward-form logit" ;;
   exp52a) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED" ;;
+  adaln) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.adaln --cfg.prompt.tokens none $CENTRED" ;;
   exp52c-presrew) ARM_ARGS="$ARM_ARGS --cfg.prompt.distill-weight 1.0 --cfg.prompt.no-adaln --cfg.prompt.tokens none $CENTRED --rl.presence-reward add --rl.presence-reward-form logit" ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
@@ -164,6 +168,7 @@ sbatch \
     --gpus-per-node=A100:$NGPU \
     --ntasks-per-node=$NGPU \
     ${QOS:+--qos=$QOS} \
+    ${EXCLUDE:+--exclude=$EXCLUDE} \
     --mem=$MEM \
     --time=$TIME \
     --array="$ARRAY" \
