@@ -25,6 +25,7 @@ from canvit.scanpath.models import _pixel_cells
 
 LOGS = Path("/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs")
 RETINA = "cmf0.75_res65_cps6"
+GAIN = "gain over no policy [mean, 95 % interval]"
 EXP42 = "jon_exp42_policy_seeds/exp42-p2l3-pg-e5.0-s{}-lr0.1x-from40960/checkpoints/step-57344.pt"
 CKPT = {f"reconstruction-s{s}": LOGS / EXP42.format(s)
         for s in (1, 2, 3)}
@@ -50,7 +51,9 @@ def logits(name: str, out: str) -> None:
     ep = PolicyEpisode.load(CKPT[name], device=dev, need_policy=True, overrides=over)
     ep.amp = False  # fp32 on any GPU
     patcher = getattr(ep.model, "canvit", ep.model).patcher
-    patcher.fix_retina(patcher.retina_names.index(RETINA))
+    if patcher.fixed_retina is None:  # the search checkpoints are loaded on one retina already
+        patcher.fix_retina(patcher.retina_names.index(RETINA))
+    assert patcher.retina_names[patcher.fixed_retina] == RETINA
     if name == "untrained":
         torch.manual_seed(0)
         ep.joint = ep.task.build_policy(ep.model, device=dev, canvas_grid=GRID, generator=torch.Generator(device=dev))
@@ -121,12 +124,21 @@ def _fit(d, score, free):
     return (w * mask).detach()
 
 
+def _paired_interval(a, b, pic, n=2000):
+    """Mean over pictures of a - b and its 95 % bootstrap interval over pictures."""
+    _, inv = np.unique(pic, return_inverse=True)
+    d = np.bincount(inv, a - b) / np.bincount(inv)
+    boot = d[np.random.default_rng(0).integers(0, len(d), (n, len(d)))].mean(1)
+    return [round(float(x), 4) for x in (d.mean(), *np.quantile(boot, (0.025, 0.975)))]
+
+
 def fit(out: str) -> None:
     out_ = Path(out)
     d = {f"{task.sets[k].name}_{part}": _tables(ds, task, k) for task, k, part, ds in _data()}
     names = sorted(p.stem for p in out_.glob("*.pt"))
     terms = {"temperature": (0,), "+ centre bias": (0, 1), "+ distance": (0, 1, 2)}
     res: dict = {}
+    habits = {}  # centre bias + distance without any policy: what a policy has to beat
     for name in ["no policy", *names]:
         s = (torch.load(out_ / f"{name}.pt") if name in names
              else {k: torch.zeros(len(v["cell"]), GRID * GRID) for k, v in d.items()})
@@ -144,13 +156,15 @@ def fit(out: str) -> None:
                 res.setdefault(set_, {}).setdefault(name, {})[label] = {
                     "ig": picture_mean(ig, va["pic"]), "weights_score_bias_distance": [round(float(x), 3) for x in w],
                     "ig_t2_9": picture_mean(ig[va["t"] > 1], va["pic"][va["t"] > 1])}
-                np.savez_compressed(out_ / f"ig_{set_}_{name}_{free}.npz", ig=ig, pic=va["pic"], t=va["t"])
+                if label == "+ distance":
+                    habits.setdefault(set_, ig)
+                    res[set_][name][GAIN] = _paired_interval(ig, habits[set_], va["pic"])
     (out_ / "table.json").write_text(json.dumps(res, indent=1))
     for set_, r in res.items():
         print(f"\n{set_} (validation, bits per fixation over the centre bias)")
         for name, row in r.items():
-            print(f"  {name:20s}" + "".join(f"  {k}: {v['ig']:+.3f}" for k, v in row.items()),
-                  row["+ distance"]["weights_score_bias_distance"])
+            print(f"  {name:20s}" + "".join(f"  {k}: {row[k]['ig']:+.3f}" for k in terms),
+                  row[GAIN], row["+ distance"]["weights_score_bias_distance"])
 
 
 if __name__ == "__main__":
