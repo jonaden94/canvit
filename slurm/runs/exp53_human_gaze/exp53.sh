@@ -42,7 +42,12 @@ case "$ARM" in
   G)  CFG_FEATURES=dinov3 ;;
   R0|R1)
       CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1/checkpoints/step-360448.pt
-      [ "$ARM" = R0 ] || CFG_INIT_POLICY=$LOGS/jon_exp42_policy_seeds/exp42-p2l3-pg-e5.0-s$SEED-lr0.1x-from40960/checkpoints/step-57344.pt ;;
+      if [ "$ARM" = R1 ]; then
+        CFG_INIT_POLICY=$LOGS/jon_exp42_policy_seeds/exp42-p2l3-pg-e5.0-s$SEED-lr0.1x-from40960/checkpoints/step-57344.pt
+        # size of R0's features / R1's at step 0 (summed absolute size, 32 training scanpaths), one constant per seed
+        case "$SEED" in 1) CFG_INIT_POLICY_SCALE=0.08995 ;; 2) CFG_INIT_POLICY_SCALE=0.14464 ;; 3) CFG_INIT_POLICY_SCALE=0.08986 ;;
+          *) echo "REFUSING: no scale measured for seed $SEED"; exit 1 ;; esac
+      fi ;;
   T|T0)
       CFG_SEED_CKPT=${SEED_CKPT:?the finished arm E run of this seed: .../checkpoints/best.pt}
       [ "$ARM" = T0 ] || CFG_BACKBONE_LR=1e-5 ;;

@@ -199,7 +199,7 @@ class GazeRunTask:
                                         path=c.init_policy)
                 if state is None:
                     raise ValueError(f"{c.init_policy} holds no learned policy")
-                model.head.load_policy(state["scorer"])
+                model.head.load_policy(state["scorer"], c.init_policy_scale)
                 log.info("policy started from %s", c.init_policy)
         if not consumes_full_image(model):
             raise ValueError("the gaze task needs a foveated backbone (it fixates; it does not zoom)")

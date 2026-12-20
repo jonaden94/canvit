@@ -31,7 +31,8 @@ is input only, fixations 1-9 are predicted. No human search gaze, and no COCO-Se
 
 The scores are the scorer's output plus a learned weight times the log centre bias of the sample's set (a smoothed map of the
 set's training fixations). `--cfg.init-policy <.pt>` starts the scorer's inner layers from another run's policy; the output
-layer, the history input and the centre bias's weight start as in a fresh head of the same seed. `--cfg.backbone-lr` > 0 tunes the backbone too.
+layer, the history input and the centre bias's weight start as in a fresh head of the same seed
+(`--cfg.init-policy-scale`: a fixed factor that brings the loaded features to the size of fresh ones). `--cfg.backbone-lr` > 0 tunes the backbone too.
 
 ## Numbers
 

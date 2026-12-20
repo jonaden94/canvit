@@ -39,7 +39,11 @@ def history_maps(past: Tensor, grid: int = POLICY_GRID) -> Tensor:
 
 
 class GazeHead(nn.Module):
-    """Scores [B, G*G] = scorer(features, history) + w * log centre bias (w learned, 1 at the start)."""
+    """Scores [B, G*G] = score_scale * scorer(features, history) + w * log centre bias (w learned, 1 at the start).
+
+    ``score_scale`` is fixed, 1 unless the inner layers come from another policy (``load_policy``)."""
+
+    score_scale: Tensor
 
     def __init__(self, *, feature_dim: int, history: bool, width: int, block_layers: int, levels: int):
         super().__init__()
@@ -49,16 +53,22 @@ class GazeHead(nn.Module):
             block_layers=block_layers, levels=levels, action_space="fixation", input_norm="none",
             groups=("ln_feat", f"history:{HISTORY_CHANNELS}") if history else ("ln_feat",))
         self.prior_weight = nn.Parameter(torch.ones(()))
+        self.register_buffer("score_scale", torch.ones(()))
 
     def forward(self, feats: Tensor, past: Tensor, log_prior: Tensor) -> Tensor:
         """``feats`` [B, C, G, G], ``past`` [B, t, 2] fixations so far, ``log_prior`` [B, G*G] (finite)."""
         x = torch.cat([feats, history_maps(past)], 1) if self.history else feats
-        return self.scorer(x).flatten(1) + self.prior_weight * log_prior
+        return self.score_scale * self.scorer(x).flatten(1) + self.prior_weight * log_prior
 
-    def load_policy(self, state: dict[str, Tensor]) -> None:
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        state_dict.setdefault(prefix + "score_scale", torch.ones(()))  # checkpoints from before it existed
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def load_policy(self, state: dict[str, Tensor], scale: float = 1.0) -> None:
         """Take the inner layers of another policy's scorer. The output layer, the history group (which the policy
         lacks) and the centre bias's weight stay as initialised, so a fresh head of the same seed differs only in the
-        inner layers."""
+        inner layers. ``scale`` does what multiplying the features before the output layer would do (up to a constant
+        per picture, which the softmax ignores): a trained policy's features are far larger than fresh ones."""
         own = self.scorer.state_dict()
         history = {k for k in own if k.startswith(("frontend.proj.1.", "frontend.norm.1."))}
         if set(own) - history != set(state):
@@ -67,6 +77,7 @@ class GazeHead(nn.Module):
         fresh = history | {k for k in own if k.startswith("head.1.")}  # head.1: the last 1x1 conv, features -> score
         gate = torch.cat([state["frontend.gate"], own["frontend.gate"][1:]])
         self.scorer.load_state_dict(state | {k: own[k] for k in fresh} | {"frontend.gate": gate})
+        self.score_scale.fill_(scale)
 
 
 class CanViTForGaze(nn.Module):

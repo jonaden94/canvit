@@ -114,7 +114,23 @@ def test_a_loaded_policy_gives_the_inner_layers_and_nothing_else():
             assert torch.equal(b[k], torch.cat([old[k], a[k][1:]]))
         else:
             assert torch.equal(b[k], a[k] if k in as_r0 else old[k]), k
-    assert torch.equal(r1.prior_weight, r0.prior_weight)
+    assert torch.equal(r1.prior_weight, r0.prior_weight) and r0.score_scale == r1.score_scale == 1
+
+    # the fixed scale = the features before the output layer times that number
+    x = torch.randn(2, 8, 32, 32), torch.rand(2, 3, 2) - 0.5, torch.randn(2, 1024)
+    scaled = fresh()
+    scaled.load_policy(old, 0.09)
+    hook = r1.scorer.head[-1].register_forward_pre_hook(lambda m, a: (a[0] * 0.09,))
+    want = r1(*x).log_softmax(-1)
+    hook.remove()
+    assert torch.allclose(scaled(*x).log_softmax(-1), want, atol=1e-5)
+    assert not torch.allclose(r1(*x).log_softmax(-1), want, atol=1e-3)
+    # it is in the checkpoint (a rebuilt head gets it back) and is not trained; older checkpoints without it load as 1
+    again = fresh()
+    again.load_state_dict(scaled.state_dict())
+    assert torch.equal(again(*x), scaled(*x)) and "score_scale" not in dict(scaled.named_parameters())
+    again.load_state_dict({k: v for k, v in scaled.state_dict().items() if k != "score_scale"})
+    assert again.score_scale == 1
     with pytest.raises(ValueError, match="does not fit"):
         fresh().load_policy({k: v for k, v in old.items() if "enc" not in k})
 
