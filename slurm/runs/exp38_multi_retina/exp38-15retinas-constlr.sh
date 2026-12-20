@@ -19,7 +19,10 @@ ARM="${1:?usage: $0 A|C}"
 RUN_GROUP=jon_exp38_multi_retina
 SEED=1
 TIME=0-02:15:00               # exp38 chunk: 99 min (86 min training, 1 min val); + math block 0, 15-retina val, 1st-job val
-MEM=512G
+# Whole grete node, 480G (12-20): 512G fits only the 1 TB nodes (a 512 GB node offers ~485G); same billing as 4 A100 on
+# grete:shared. 40 GB cards suffice: peak GPU memory 22 GB (exp38, 4 GPU) and 21 GB (15 retinas, row 10); node RAM in use at most 15 % of ggpu201's 1 TB (~155 GB; W&B system stats).
+PARTITION=grete
+MEM=480G
 NGPU=4
 TASK=distill
 EXCLUDE=ggpu103,ggpu104,ggpu149,ggpu151,ggpu195,ggpu211   # nodes with 0:53 deaths since 12-17 (grete-cluster skill)
@@ -56,6 +59,7 @@ export TASK RUN_GROUP RUN_NAME NGPU EXTRA_ARGS TRAIN_COMMIT
 for v in $(compgen -v); do [[ "$v" == CFG_* || "$v" == OPT_* ]] && export "$v"; done
 
 sbatch \
+    --partition=$PARTITION \
     --gpus-per-node=A100:$NGPU \
     --ntasks-per-node=$NGPU \
     --mem=$MEM \
