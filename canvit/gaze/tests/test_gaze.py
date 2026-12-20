@@ -1,0 +1,206 @@
+"""The gaze task on a synthetic scanpath pool with a tiny random foveated backbone (CPU)."""
+
+import json
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from canvit.core.policy.net import ViewpointScorer
+from canvit.gaze.config import GazeConfig
+from canvit.gaze.model import HISTORY_CHANNELS, CanViTForGaze, GazeHead, history_maps
+from canvit.gaze.pool import assign_splits
+from canvit.gaze.task import GazeRunTask, replay
+from canvit.harness.run import RunSettings, run
+from canvit.search.tests.test_search_task import _FOVEATED
+
+CPU = torch.device("cpu")
+
+
+@pytest.fixture(scope="module")
+def pool(tmp_path_factory):
+    """Two sets, 10 pictures each, 3 people; 2-6 fixations per scanpath."""
+    import pysaliency
+    from pysaliency.datasets import ScanpathFixations, Scanpaths
+    root = tmp_path_factory.mktemp("pool")
+    rng = np.random.default_rng(0)
+    for name, (h, w) in {"A": (60, 80), "B": (70, 50)}.items():
+        d = root / name
+        d.mkdir()
+        files = []
+        for i in range(10):
+            files.append(str(d / f"{i}.png"))
+            Image.fromarray(rng.integers(0, 255, (h, w, 3), dtype=np.uint8)).save(files[-1])
+        pic = np.repeat(np.arange(10), 3)
+        L = rng.integers(2, 7, len(pic))
+        split = np.where(pic < 6, 0, np.where(pic < 8, 1, 2))
+        sp = Scanpaths(xs=[rng.uniform(0, w, n) for n in L], ys=[rng.uniform(0, h, n) for n in L],
+                       ts=[np.arange(n) for n in L], n=pic, subject=np.tile(np.arange(3), 10),
+                       scanpath_attributes={"split": split, "picture": pic, "order": (pic % 6) / 6})
+        pysaliency.FileStimuli(files).to_hdf5(str(d / "stimuli.hdf5"))
+        ScanpathFixations(sp).to_hdf5(str(d / "fixations.hdf5"))
+    return root
+
+
+class _TinyTask(GazeRunTask):
+    def build_model(self, device, prior_model_config=None):
+        torch.manual_seed(0)
+        c = self.cfg
+        model = CanViTForGaze(backbone_name="vits16", model_config=_FOVEATED, glimpse_grid_size=None,
+                              head_kw={"history": c.history, "width": 16, "block_layers": 1, "levels": 2}).to(device)
+        for p in model.head.parameters():  # the scorer starts at zero output: give it something to say
+            p.data = p.data + 0.05 * torch.randn_like(p)
+        return model, model.head
+
+
+def _task(pool, **kw):
+    return _TinyTask(GazeConfig(**{"pool": pool, "sets": ("A", "B"), "scene_size": 224, "max_fixations": 5,
+                                   "batch_size": 4, "eval_batch_size": 4, "num_workers": 0, "max_steps": 4,
+                                   "warmup_steps": 1, "device": "cpu", "amp": False, "tracker": "none"} | kw))
+
+
+def _scores(pool, **kw):
+    """(batch, the policy's scores [B, T, G*G], bound task) on one mixed batch of both sets."""
+    from contextlib import nullcontext
+
+    from torch.utils.data import ConcatDataset
+
+    from canvit.gaze.data import collate
+    task = _task(pool, **kw)
+    model, _ = task.build_model(CPU)
+    model.eval()
+    ds = ConcatDataset([task.dataset(0, "train"), task.dataset(1, "train")])
+    batch = collate([ds[i] for i in (0, 5, 18, 23)])
+    bound, out = replay(task, model, batch, nullcontext())
+    return batch, torch.stack([s for _, s in out], 1), bound
+
+
+def test_history_maps():
+    past = torch.tensor([[[-0.5, 0.25], [0.5, -0.25]]])
+    m = history_maps(past)
+    assert m.shape == (1, HISTORY_CHANNELS, 32, 32)
+    c = (torch.arange(32) + 0.5) / 16 - 1
+    assert torch.allclose(m[0, 1, 0], c - 0.5) and torch.allclose(m[0, 2, :, 0], c + 0.25)  # newest first: dx, dy
+    assert torch.allclose(m[0, 3], torch.hypot(c[None] + 0.5, c[:, None] - 0.25))
+    assert m[0, 6:12].abs().sum() == 0  # no 3rd / 4th past fixation
+    for x, y in past[0]:  # the all-past map peaks at both
+        near = m[0, 12] > 0.6
+        assert near[int((y + 1) * 16), int((x + 1) * 16)]
+    assert torch.allclose(m[0, 13], torch.tensor(0.2))
+
+
+def test_a_loaded_policy_starts_as_the_old_one_and_can_learn_the_new_inputs():
+    torch.manual_seed(0)
+    kw = {"width": 16, "block_layers": 1, "levels": 2}
+    old = ViewpointScorer(canvas_dim=8, n_scale=1, scales=(1.0,), centers_per_axis=32, action_space="fixation",
+                          input_norm="none", groups=("ln_feat",), **kw)
+    for p in old.parameters():
+        p.data = p.data + 0.1 * torch.randn_like(p)
+    head = GazeHead(feature_dim=8, history=True, **kw)
+    head.load_policy(old.state_dict())
+    x, past = torch.randn(2, 8, 32, 32), torch.rand(2, 3, 2) - 0.5
+    out = head(x, past, torch.randn(2, 1024))
+    assert torch.allclose(out, old(x).flatten(1), atol=1e-6)
+    out[:, 3].sum().backward()
+    assert head.scorer.frontend.gate.grad[1:].abs().sum() > 0 and head.prior_weight.grad.abs() > 0
+    with pytest.raises(ValueError, match="does not fit"):
+        head.load_policy({k: v for k, v in old.state_dict().items() if "enc" not in k})
+
+
+def test_assign_splits_keeps_strata_and_is_nested():
+    strata = {i: "a" if i < 100 else "b" for i in range(200)}
+    s = assign_splits(strata)
+    assert s == assign_splits(strata)
+    for grp in (range(100), range(100, 200)):
+        assert [sum(s[i][0] == k for i in grp) for k in range(3)] == [80, 10, 10]
+        assert sum(s[i][0] == 0 and s[i][1] < 0.1 for i in grp) == 8
+
+
+def test_loss_is_the_mean_information_gain_and_matches_pysaliency(pool):
+    """Loss in nats = mean over scored fixations; its bits over the centre bias = pysaliency's IG of the same
+    densities, up to where in a cell the centre bias puts its mass."""
+    from canvit.scanpath.models import GridScanpathModel
+    batch, scores, bound = _scores(pool)
+    total, n = 0.0, 0
+    for t in range(scores.shape[1]):
+        total += bound.step_loss((t, scores[:, t])).combined / bound.rollout_length
+        logp, bias, ok = bound.log_probs((t, scores[:, t]))
+        n += int(ok.sum())
+        assert torch.isfinite(logp[ok]).all() and torch.isfinite(bias[ok]).all()
+        for b in torch.nonzero(ok)[:, 0].tolist():
+            data = bound.task.sets[int(batch["set"][b])]
+            i = int(batch["scanpath"][b])
+            sp = data.fixations.scanpaths
+            model = GridScanpathModel({(i, t + 1): scores[b, t].numpy()}, scene_size=224, name="m", temperature=1.0)
+            ld = model.conditional_log_density(data.stimuli[int(sp.n[i])], sp.xs[i][:t + 1], sp.ys[i][:t + 1],
+                                               sp.ts[i][:t + 1], attributes={"scanpath_index": i})
+            from canvit.scanpath.models import _pixel_cells
+            cell, count = _pixel_cells(*data.size(i), 224, 32)
+            x, y = int(sp.xs[i][t + 1]), int(sp.ys[i][t + 1])
+            assert ld[y, x] + np.log(count[cell[y, x]]) == pytest.approx(float(logp[b]), abs=1e-4)
+    assert n == bound.n_targets
+    per = [bound.log_probs((t, scores[:, t])) for t in range(scores.shape[1])]
+    assert float(total) == pytest.approx(-float(sum(lp[ok].sum() for lp, _, ok in per)) / n, rel=1e-5)
+
+
+def test_what_each_arm_sees(pool):
+    """Change one thing at a time in the human's path and see which predictions may move."""
+    def moved(**kw):
+        torch.manual_seed(0)
+        batch, a, _ = _scores(pool, **kw)
+        return batch, a
+    b, own = moved()
+    _, start = moved(glimpses="start")
+    _, other = moved(glimpses="other_picture")
+    _, blank = moved(glimpses="none", history=False)
+    assert torch.allclose(own[:, 0], start[:, 0]) and torch.allclose(own[:, 0], other[:, 0])  # glimpse 0 is the same
+    assert not torch.allclose(own[:, 1], start[:, 1]) and not torch.allclose(own[:, 1], other[:, 1])
+    assert torch.allclose(blank[0, 0], blank[0, 1])  # no canvas, no history: nothing changes over time
+    _, nohist = moved(glimpses="start", history=False)
+    assert torch.allclose(nohist[:, 0], nohist[:, 1])  # start glimpse only: nor here
+    assert not torch.allclose(start[:, 0], start[:, 1])  # with the history it does
+
+
+def test_other_picture_glimpses_come_from_another_picture(pool):
+    task = _task(pool, glimpses="other_picture")
+    d = task.dataset(0, "train")
+    for k in range(len(d)):
+        i = int(d.indices[k])
+        j = d.donor(i)
+        assert d.data.picture[i] != d.data.picture[j] and d.data.split[j] == 0
+        assert min(d.data.length[j], 5) >= min(d.data.length[i], 5) and d.donor(i) == j
+        s = d[k]
+        assert torch.equal(s["places"][0], s["fix"][0])
+        assert len(s["fix"]) < 2 or not torch.allclose(s["places"][1:], s["fix"][1:])
+
+
+def test_train_fraction_takes_pictures(pool):
+    s = _task(pool).sets[0]
+    assert set(s.picture[s.indices("train", 0.5)]) == {0, 1, 2}
+
+
+@pytest.mark.parametrize("finetune", [False, True])
+def test_trains_end_to_end_and_restores(pool, tmp_path, finetune):
+    task = _task(pool, backbone_lr=1e-5 if finetune else 0.0)
+    spec = task.default_spec()
+    assert spec.train_backbone is finetune
+    built = {}
+    build = task.build_model
+    task.build_model = lambda *a, **kw: built.setdefault("m", build(*a, **kw))
+    before = {k: v.clone() for k, v in build(CPU)[0].canvit.state_dict().items()}
+    settings = RunSettings(n_steps=2, eval_every=2, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu",
+                           tracker="none")
+    last = run(task=task, spec=spec, settings=settings)
+    assert np.isfinite(last["total_loss"])
+    after = built["m"][0].canvit.state_dict()
+    assert any(not torch.equal(v, after[k]) for k, v in before.items()) is finetune
+    task.build_model = build
+    task.cfg.save_scores = tmp_path / "s.npz"
+    model, head = task.build_model(CPU)
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=CPU, step=0)
+    z = np.load(tmp_path / "s.npz")
+    d = task.sets
+    assert len(z["logp"]) == sum(int((np.minimum(s.length[s.indices("val")], 5) - 1).sum()) for s in d)
+    assert out["ig"] == pytest.approx((out["ig_A"] + out["ig_B"]) / 2)
+    json.dumps(task.model_config(model))

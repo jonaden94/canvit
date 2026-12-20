@@ -1,0 +1,96 @@
+"""The ``gaze`` task's config: a fixation policy trained on human scanpaths (docs/gaze.md)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from canvit.harness.config import FoveatedScaleConfig
+
+POOL = Path("/mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/gaze_pool_v1")
+
+
+@dataclass
+class GazeConfig:
+    """One scanpath = one sample. After the glimpses at fixations 0..t-1 the policy predicts the 32x32 cell of fixation
+    t; the loss is the cross-entropy, averaged over the fixations of the batch."""
+
+    model_repo: str | None = None
+    """The pretrained foveated CanViT (a training ``.pt``). Required for a fresh run."""
+    retina: str | None = "cmf0.75_res65_cps6"
+    """The one retina of a multi-retina backbone that is used."""
+    foveated_scale: FoveatedScaleConfig = field(
+        default_factory=lambda: FoveatedScaleConfig(mode="fixed", fixed_scale=2.0))
+    """Must match the backbone's pretraining view scale."""
+    scene_size: int = 512
+
+    # --- data
+    pool: Path = POOL
+    """The pool folder (``canvit.gaze.pool``): one pysaliency folder per set, with split / picture attributes."""
+    sets: tuple[str, ...] = ("AVS", "WILMING")
+    """Trained on and validated on (each set on its own). Any folder of ``pool``."""
+    train_fraction: float = 1.0
+    """Train on this share of the training PICTURES (fixed, nested subsets; the same share of every stratum)."""
+    eval_split: Literal["train", "val", "test"] = "val"
+    """The split ``evaluate`` scores. Test pictures only once, at the end."""
+    max_fixations: int = 10
+    """Use fixations 0..max_fixations-1; 0 is input only, so the rest are predicted."""
+    start: Literal["fixation", "centre"] = "fixation"
+    """Where glimpse 0 lands: the person's fixation 0, or the picture centre (as the search / distill rollouts do)."""
+
+    # --- what the policy sees
+    features: Literal["canvas", "dinov3"] = "canvas"
+    """``canvas``: CanViT's canvas after the glimpses. ``dinov3``: patch features of the whole sharp picture."""
+    glimpses: Literal["own", "other_picture", "start", "none"] = "own"
+    """``own``: glimpses at the person's fixations. ``other_picture``: glimpse 0 at the person's, the later ones where
+    someone looked on ANOTHER picture of the same set. ``start``: glimpse 0 only. ``none``: the blank canvas."""
+    history: bool = True
+    """Past-fixation input (``model.history_maps``): distance, dx, dy of the last 4, all past positions, the index."""
+
+    # --- the policy (exp42's scorer)
+    width: int = 128
+    block_layers: int = 3
+    levels: int = 3
+    init_policy: Path | None = None
+    """Start the scorer from the policy in this checkpoint (its ``policy_state``) instead of fresh weights. Inputs it
+    does not know (the history) and the centre bias start with weight 0, so at step 0 it is the loaded policy."""
+    seed_ckpt: Path | None = None
+    """Start from the WEIGHTS of another gaze run (backbone + policy), fresh optimizer (RunSettings.seed_ckpt)."""
+
+    # --- optimisation
+    peak_lr: float = 1e-4
+    backbone_lr: float = 0.0
+    """0: the backbone is frozen. > 0: it is tuned too, at this learning rate (same schedule)."""
+    weight_decay: float = 1e-2
+    warmup_steps: int = 200
+    max_steps: int = 8000
+    bptt_chunk_size: int = 2
+    """Tuned backbone only: backpropagate through this many glimpses at a time, as in pretraining."""
+    batch_size: int = 32
+    eval_batch_size: int = 64
+    num_workers: int = 8
+    grad_clip: float = 1.0
+    val_every: int = 500
+    log_every: int = 20
+    save_scores: Path | None = None
+    """``evaluate`` also writes every scored fixation to this ``.npz`` (``task.evaluate``)."""
+
+    # --- run
+    device: str = "cuda"
+    amp: bool = True
+    seed: int = 0
+    run_group: str | None = None
+    run_name: str | None = None
+    logs_dir: Path = Path("logs")
+    tracker: Literal["comet", "wandb", "none"] = "wandb"
+    wandb_project: str | None = field(default_factory=lambda: os.environ.get("WANDB_PROJECT"))
+    wandb_entity: str | None = field(default_factory=lambda: os.environ.get("WANDB_ENTITY") or None)
+    wandb_dir: Path | None = field(
+        default_factory=lambda: Path(os.environ["WANDB_DIR"]) if os.environ.get("WANDB_DIR") else None)
+
+    @property
+    def n_timesteps(self) -> int:
+        """Glimpses per rollout = predicted fixations (the harness reads the BPTT horizon here)."""
+        return self.max_fixations - 1

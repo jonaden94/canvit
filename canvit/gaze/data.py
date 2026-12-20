@@ -1,0 +1,106 @@
+"""Scanpaths of the pool as training samples: ``canvit.scanpath.data.ScanpathDataset`` plus the set, the picture, the
+glimpse places and the target cells."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from canvit.gaze.centre_bias import CentreBias
+from canvit.gaze.pool import SPLITS
+from canvit.scanpath.data import ScanpathDataset, clip_to_stimuli, pixel_to_scene
+from canvit.scanpath.models import _pixel_cells
+
+GRID = 32
+
+
+class GazeSet:
+    """One set of the pool (pysaliency stimuli + scanpaths) with its split, and the centre bias of its training
+    pictures (of ``prior_from`` if the set has none, e.g. a test-only set)."""
+
+    def __init__(self, pool: Path, name: str):
+        import pysaliency
+        self.name = name
+        self.stimuli = pysaliency.read_hdf5(str(Path(pool) / name / "stimuli.hdf5"))
+        self.stimuli.cached = False
+        fixations = pysaliency.read_hdf5(str(Path(pool) / name / "fixations.hdf5"))
+        self.fixations, _ = clip_to_stimuli(self.stimuli, fixations)
+        a = self.fixations.scanpaths.scanpath_attributes
+        self.split, self.picture = np.asarray(a["split"]).astype(int), np.asarray(a["picture"]).astype(int)
+        self.order = np.asarray(a["order"], float)
+        self.subject = np.asarray(self.fixations.scanpaths.subject).astype(int)
+        self.length = np.asarray(self.fixations.scanpaths.length).astype(int)
+
+    def indices(self, split: str, fraction: float = 1.0) -> np.ndarray:
+        return np.flatnonzero((self.split == SPLITS.index(split)) & (self.order < fraction))
+
+    def xy(self, i: int, n: int) -> np.ndarray:
+        """[<= n, 2] the first fixations of scanpath i, in picture pixels."""
+        sp, n = self.fixations.scanpaths, min(n, self.length[i])
+        return np.stack([sp.xs[i][:n], sp.ys[i][:n]], -1).astype(np.float64)
+
+    def size(self, i: int) -> tuple[int, int]:
+        h, w = self.stimuli.sizes[int(self.fixations.scanpaths.n[i])][:2]
+        return int(h), int(w)
+
+    def centre_bias(self, max_fixations: int, fraction: float = 1.0) -> CentreBias:
+        rel, pic = [], []
+        for i in self.indices("train", fraction):
+            h, w = self.size(i)
+            xy = self.xy(i, max_fixations)[1:]  # fixation 0 is never predicted
+            rel.append(xy / (w, h))
+            pic.append(np.full(len(xy), self.picture[i]))
+        return CentreBias(np.concatenate(rel), np.concatenate(pic))
+
+
+class GazeDataset(Dataset):
+    """The scanpaths ``indices`` of one set. ``places`` = where the glimpses land (scene (x, y)), ``cell`` = the target
+    cell of every fixation (row * GRID + column; the cell of the pixel it fell on, as ``canvit.scanpath`` scores it)."""
+
+    def __init__(self, data: GazeSet, indices: np.ndarray, *, set_id: int, scene_size: int, max_fixations: int,
+                 start: str, glimpses: str):
+        self.data, self.indices, self.set_id = data, np.asarray(indices), set_id
+        self.base = ScanpathDataset(data.stimuli, data.fixations, scene_size=scene_size)
+        self.scene, self.max_fix, self.start, self.glimpses = scene_size, max_fixations, start, glimpses
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def donor(self, i: int) -> int:
+        """A scanpath of the same split on another picture that is at least as long (fixed per scanpath)."""
+        d, need = self.data, min(self.data.length[i], self.max_fix)
+        ok = self.indices[(d.length[self.indices] >= need) & (d.picture[self.indices] != d.picture[i])]
+        return int(np.random.default_rng(int(i)).choice(ok))
+
+    def __getitem__(self, k: int) -> dict:
+        i = int(self.indices[k])
+        s = self.base[i]
+        hw = self.data.size(i)
+        px = self.data.xy(i, self.max_fix)
+        L = len(px)
+        fix = s["fix"][:L]
+        places = fix.clone()
+        if self.glimpses == "other_picture":
+            j = self.donor(i)
+            jh, jw = self.data.size(j)
+            rel = self.data.xy(j, L) / (jw, jh) * (hw[1], hw[0])
+            places[1:] = pixel_to_scene(torch.tensor(rel[1:], dtype=torch.float32), hw=hw, scene=self.scene)
+        if self.start == "centre":
+            places[0] = 0.0
+        cell = _pixel_cells(*hw, self.scene, GRID)[0][px[:, 1].astype(int), px[:, 0].astype(int)]
+        return s | {"fix": fix, "places": places, "cell": torch.from_numpy(cell), "n_fix": torch.tensor(L),
+                    "set": torch.tensor(self.set_id), "picture": torch.tensor(int(self.data.picture[i])),
+                    "subject": torch.tensor(int(self.data.subject[i]))}
+
+
+def collate(batch: list[dict]) -> dict:
+    """Stack; pad ``fix`` / ``places`` with the last fixation and ``cell`` with -1 to the longest scanpath."""
+    L = max(int(s["n_fix"]) for s in batch)
+    out = {k: torch.stack([s[k] for s in batch]) for k in batch[0] if k not in ("fix", "places", "cell")}
+    for k in ("fix", "places"):
+        out[k] = torch.stack([torch.cat([s[k], s[k][-1:].expand(L - len(s[k]), -1)]) for s in batch])
+    out["cell"] = torch.stack([torch.cat([s["cell"], s["cell"].new_full((L - len(s["cell"]),), -1)]) for s in batch])
+    return out

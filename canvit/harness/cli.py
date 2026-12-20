@@ -34,6 +34,7 @@ import tyro
 
 from canvit.ade20k.config import Ade20kConfig
 from canvit.distill.config import Config
+from canvit.gaze.config import GazeConfig
 from canvit.harness.config import JointPolicyConfig
 from canvit.harness.run import RunSettings, run
 from canvit.harness.spec import BpttSpec, GroupOptim, ScheduleSpec, TrainSpec, fixed_horizon_bptt
@@ -527,11 +528,44 @@ class SearchCmd:
                              f"({' '.join(map(str, centred if wrong == plain else plain))} is the other fit)")
 
 
+@dataclass
+class GazeCmd:
+    """A fixation policy trained on human scanpaths (free viewing) by imitation: cross-entropy with where the person
+    looked next. The policy is the task's HEAD; the backbone is frozen unless ``--cfg.backbone-lr`` is > 0."""
+
+    cfg: GazeConfig = field(default_factory=GazeConfig)
+    preset: PresetName = "default"
+    spec: SpecOverrides = field(default_factory=SpecOverrides)
+    opts: HarnessOpts = field(default_factory=HarnessOpts)
+
+    def build(self) -> tuple[Any, RunSettings]:
+        from canvit.gaze.task import GazeRunTask
+
+        settings = RunSettings(
+            n_steps=self.opts.n_steps if self.opts.n_steps is not None else self.cfg.max_steps,
+            eval_every=self.opts.eval_every if self.opts.eval_every is not None else self.cfg.val_every,
+            log_every=self.cfg.log_every, grad_clip=self.cfg.grad_clip, amp=self.cfg.amp,
+            seed=self.opts.seed if self.opts.seed is not None else self.cfg.seed,
+            device=self.cfg.device, seed_ckpt=self.cfg.seed_ckpt,
+            resume=self.opts.resume if self.opts.resume is not None else False,
+            max_steps=self.cfg.max_steps,
+            **_identity(self.cfg, self.opts, prefix="gaze"),
+            **{**_common(self.opts),
+               "ckpt_at_eval": self.opts.ckpt_at_eval if self.opts.ckpt_at_eval is not None else True,
+               "keep_ckpts": self.opts.keep_ckpts if self.opts.keep_ckpts is not None else 1},
+        )
+        return GazeRunTask(self.cfg), settings
+
+    def lr_wd(self) -> tuple[float, float]:
+        return self.cfg.peak_lr, self.cfg.weight_decay
+
+
 Command = (
     Annotated[DistillCmd, tyro.conf.subcommand(name="distill")]
     | Annotated[Ade20kCmd, tyro.conf.subcommand(name="ade20k")]
     | Annotated[In1kCmd, tyro.conf.subcommand(name="in1k")]
     | Annotated[SearchCmd, tyro.conf.subcommand(name="search")]
+    | Annotated[GazeCmd, tyro.conf.subcommand(name="gaze")]
 )
 
 

@@ -253,7 +253,14 @@ case "$TASK" in
             exit 1
         fi
         ;;
-    *) log "ERROR: TASK must be distill|ade20k|in1k|search, got '$TASK'"; exit 1 ;;
+    gaze)
+        # Single-GPU only (its loader does not shard by rank); the scanpath pool comes from GazeConfig.pool.
+        if [ "${NGPU:-1}" -gt 1 ]; then
+            log "ERROR: TASK=gaze does not support DDP (NGPU=$NGPU) — use NGPU=1"
+            exit 1
+        fi
+        ;;
+    *) log "ERROR: TASK must be distill|ade20k|in1k|search|gaze, got '$TASK'"; exit 1 ;;
 esac
 if [ -n "${WANDB_ENTITY:-}" ]; then _TASK_ARGS+=(--cfg.wandb-entity "$WANDB_ENTITY"); fi
 if [ -n "${WANDB_DIR:-}" ]; then _TASK_ARGS+=(--cfg.wandb-dir "$WANDB_DIR"); fi

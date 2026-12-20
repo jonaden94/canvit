@@ -41,7 +41,9 @@ def efference_copy_map(centres: Tensor, grid: int, sigma: float) -> Tensor:
 
 
 def group_sizes(canvas_dim: int, groups: tuple[str, ...]) -> list[int]:
-    return [1 if g in _SCALAR_GROUPS else canvas_dim for g in groups]
+    """Channels per group. ``"<name>:<n>"`` is a group of n channels that the caller appends itself (the gaze task's
+    fixation history)."""
+    return [1 if g in _SCALAR_GROUPS else int(g.split(":")[1]) if ":" in g else canvas_dim for g in groups]
 
 
 def feature_channels(canvas_dim: int, groups: tuple[str, ...] = FEATURE_GROUPS) -> int:

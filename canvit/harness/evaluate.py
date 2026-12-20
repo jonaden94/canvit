@@ -50,6 +50,7 @@ import tyro
 from canvit.ade20k.config import Ade20kConfig
 from canvit.ade20k.dinov3_baseline import DinoV3BaselineOpts
 from canvit.distill.config import Config as DistillConfig
+from canvit.gaze.config import GazeConfig
 from canvit.harness.config import JointPolicyConfig
 from canvit.in1k.config import In1kConfig
 from canvit.scanpath.config import ScanpathConfig
@@ -255,6 +256,18 @@ class SearchEval:
 
 
 @dataclass
+class GazeEval:
+    """Human scanpaths, imitation policy: information gain over the centre bias on ``cfg.eval_split``."""
+
+    cfg: GazeConfig = field(default_factory=GazeConfig)
+    opts: EvalOpts = field(default_factory=lambda: EvalOpts(ckpt=Path()))
+
+    def build(self):
+        from canvit.gaze.task import GazeRunTask
+        return GazeRunTask(self.cfg), "gaze"
+
+
+@dataclass
 class DistillEval:
     """Pretraining: cosine-to-teacher over the fixed val subset."""
 
@@ -313,10 +326,11 @@ Command = Annotated[Ade20kEval, tyro.conf.subcommand("ade20k")] | \
     Annotated[In1kEval, tyro.conf.subcommand("in1k")] | \
     Annotated[DistillEval, tyro.conf.subcommand("distill")] | \
     Annotated[SearchEval, tyro.conf.subcommand("search")] | \
+    Annotated[GazeEval, tyro.conf.subcommand("gaze")] | \
     Annotated[ScanpathEval, tyro.conf.subcommand("scanpath")]
 
 _CHECKPOINT_EVALS: dict[str, type] = {"ade20k": Ade20kEval, "in1k": In1kEval,
-                                      "distill": DistillEval, "search": SearchEval}
+                                      "distill": DistillEval, "search": SearchEval, "gaze": GazeEval}
 
 
 def parse(argv: list[str]) -> tuple[Any, dict[str, Any] | None]:
