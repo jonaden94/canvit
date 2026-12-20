@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from canvit.gaze.centre_bias import CentreBias
 from canvit.gaze.pool import SPLITS
@@ -94,6 +94,24 @@ class GazeDataset(Dataset):
         return s | {"fix": fix, "places": places, "cell": torch.from_numpy(cell), "n_fix": torch.tensor(L),
                     "set": torch.tensor(self.set_id), "picture": torch.tensor(int(self.data.picture[i])),
                     "subject": torch.tensor(int(self.data.subject[i]))}
+
+
+class EpochOrder(Sampler[int]):
+    """Shuffled indices of one epoch per iteration; each epoch's order depends only on (seed, epoch). A run resumed at
+    ``start_step`` therefore sees the batches the uninterrupted run would have seen from there on."""
+
+    def __init__(self, n: int, *, batch_size: int, seed: int, start_step: int = 0):
+        self.n, self.seed = n, seed
+        self.epoch, skip = divmod(start_step, n // batch_size)  # the loader drops the last incomplete batch
+        self.skip = skip * batch_size
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __iter__(self):
+        order = np.random.default_rng((self.seed, self.epoch)).permutation(self.n)[self.skip:]
+        self.epoch, self.skip = self.epoch + 1, 0
+        yield from order.tolist()
 
 
 def collate(batch: list[dict]) -> dict:

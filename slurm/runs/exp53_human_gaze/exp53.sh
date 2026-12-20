@@ -9,6 +9,8 @@
 #   G  DINOv3 features of the sharp picture + history
 #   R0 / R1  arm E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy (same seed, 1-3)
 #   T  arm E's finished run (SEED_CKPT) with the backbone tuned too;  T0 the same extra steps, backbone frozen
+# A run continues from its last checkpoint (one per validation) when the same command is submitted again. PART=4000: this job
+# trains at most 4000 steps (of STEPS); AFTER=<jobid>: start when that job has ended. So two jobs of < 2 h make one long run.
 # FRAC=0.1: 10 % of the training pictures. LR, STEPS: one value for all arms, chosen on E.
 set -euo pipefail
 
@@ -31,6 +33,8 @@ CFG_SEED=$SEED
 CFG_PEAK_LR=$LR
 CFG_MAX_STEPS=$STEPS
 CFG_TRAIN_FRACTION=$FRAC
+OPT_RESUME=True
+OPT_N_STEPS="${PART:-}"
 CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 case "$ARM" in
@@ -65,7 +69,7 @@ for v in $(compgen -v); do [[ "$v" == CFG_* || "$v" == OPT_* ]] && export "$v"; 
 for v in $(compgen -v SLURM_); do unset "$v"; done
 
 sbatch \
-    --gpus-per-node=A100:1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} \
+    --gpus-per-node=A100:1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
     --exclude="${EXCLUDE:-ggpu103,ggpu104,ggpu149,ggpu151,ggpu195,ggpu211}" \
     --output="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" --error="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" \
     --export=ALL slurm/harness_train.sbatch

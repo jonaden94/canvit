@@ -207,6 +207,44 @@ def test_train_fraction_takes_pictures(pool):
     assert set(s.picture[s.indices("train", 0.5)]) == {0, 1, 2}
 
 
+@pytest.mark.parametrize("cut", ["limit", "split"])
+def test_a_resumed_run_ends_as_the_uninterrupted_one(pool, tmp_path, cut):
+    """12 steps of 9 per epoch, interrupted after step 5: killed at step 8 (the time limit), or split in two jobs. Same
+    training batches, weights, optimizer and learning-rate schedule as without the interruption."""
+    def go(where, n_steps=12, die_at=None):
+        task, seen = _task(pool, max_steps=12, warmup_steps=3), []
+        images = task.batch_images
+
+        def batch_images(batch, device):
+            if len(seen) == die_at:
+                raise KeyboardInterrupt
+            seen.append(list(zip(batch["set"].tolist(), batch["picture"].tolist(), batch["subject"].tolist())))
+            return images(batch, device)
+        task.batch_images = batch_images
+        run(task=task, spec=task.default_spec(),
+            settings=RunSettings(n_steps=n_steps, max_steps=12, eval_every=5, ckpt_at_eval=True, keep_ckpts=1,
+                                 log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none",
+                                 resume=True, ckpt_dir=tmp_path / where))
+        return seen
+
+    whole = go("whole")
+    assert len(whole) == 12 and whole[9:] != whole[:3]  # the second epoch has its own order
+    if cut == "limit":
+        with pytest.raises(KeyboardInterrupt):
+            go("cut", die_at=8)
+    else:
+        assert go("cut", n_steps=5) == whole[:5]
+    assert go("cut") == whole[5:]
+    a, b = (torch.load(tmp_path / w / "step-12.pt", weights_only=False) for w in ("whole", "cut"))
+    assert a["step"] == b["step"] == 12 and a["scheduler_state"] == b["scheduler_state"]
+    for k, v in a["model_state"].items():
+        assert torch.equal(v, b["model_state"][k]), k
+    oa, ob = a["optimizer_state"], b["optimizer_state"]
+    assert oa["param_groups"] == ob["param_groups"]
+    for i, st in oa["state"].items():
+        assert all(torch.equal(torch.as_tensor(v), torch.as_tensor(ob["state"][i][k])) for k, v in st.items())
+
+
 @pytest.mark.parametrize("finetune", [False, True])
 def test_trains_end_to_end_and_restores(pool, tmp_path, finetune):
     task = _task(pool, backbone_lr=1e-5 if finetune else 0.0)

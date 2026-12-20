@@ -20,7 +20,7 @@ from canvit.core import Viewpoint
 from canvit.core.patcher.foveated import fix_backbone_retina
 from canvit.core.policy.features import StateEncoder, _lnc
 from canvit.gaze.config import GazeConfig
-from canvit.gaze.data import GRID, GazeDataset, GazeSet, collate
+from canvit.gaze.data import GRID, EpochOrder, GazeDataset, GazeSet, collate
 from canvit.gaze.model import CanViTForGaze
 from canvit.harness.rollout import GlimpseOut, TaskLoss
 from canvit.harness.rollout.episode import consumes_full_image
@@ -125,6 +125,7 @@ class GazeRunTask:
         self.cfg = cfg
         self._sets: list[GazeSet] | None = None
         self._encoder = self._teacher = None
+        self._start_step = 0  # > 0: a resumed run (resume_start_step, called before the loaders are built)
         self._tables: dict[tuple[int, int, int], tuple[Tensor, Tensor]] = {}
 
     # --- data
@@ -166,7 +167,8 @@ class GazeRunTask:
         c = self.cfg
         train = ConcatDataset([self.dataset(k, "train", c.train_fraction) for k in range(len(self.sets))])
         log.info("training scanpaths: %s", [len(d) for d in train.datasets])
-        loader = DataLoader(train, batch_size=c.batch_size, shuffle=True, drop_last=True, num_workers=c.num_workers,
+        order = EpochOrder(len(train), batch_size=c.batch_size, seed=c.seed, start_step=self._start_step)
+        loader = DataLoader(train, batch_size=c.batch_size, sampler=order, drop_last=True, num_workers=c.num_workers,
                             collate_fn=collate, pin_memory=True, persistent_workers=c.num_workers > 0,
                             generator=torch.Generator().manual_seed(c.seed))
         return loader, self.build_val_loader()
@@ -278,7 +280,8 @@ class GazeRunTask:
         return groups
 
     def resume_start_step(self, payload, scheduler):
-        return scheduler.last_epoch
+        self._start_step = scheduler.last_epoch
+        return self._start_step
 
     def resume_state(self):
         return {}
