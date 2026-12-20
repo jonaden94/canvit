@@ -7,7 +7,7 @@
 #   B  no picture, history only            C  first glimpse only, no history     D  first glimpse + history
 #   E  the person's glimpses + history     F2 as E, later glimpses from where someone looked on another picture
 #   G  DINOv3 features of the sharp picture + history
-#   R0 / R1  arm E on backbone step-360448 with a fresh policy / with exp42's reconstruction policy (same seed, 1-3)
+#   R0 / R1  arm E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy (same seed, 1-3)
 #   T  arm E's finished run (SEED_CKPT) with the backbone tuned too;  T0 the same extra steps, backbone frozen
 # FRAC=0.1: 10 % of the training pictures. LR, STEPS: one value for all arms, chosen on E.
 set -euo pipefail

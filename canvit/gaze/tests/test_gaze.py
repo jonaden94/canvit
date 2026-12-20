@@ -90,22 +90,33 @@ def test_history_maps():
     assert torch.allclose(m[0, 13], torch.tensor(0.2))
 
 
-def test_a_loaded_policy_starts_as_the_old_one_and_can_learn_the_new_inputs():
-    torch.manual_seed(0)
+def test_a_loaded_policy_gives_the_inner_layers_and_nothing_else():
+    """Inner layers = the loaded policy's; output layer, history group and centre-bias weight = those of a
+    fresh head of the same seed."""
     kw = {"width": 16, "block_layers": 1, "levels": 2}
+    torch.manual_seed(1)
     old = ViewpointScorer(canvas_dim=8, n_scale=1, scales=(1.0,), centers_per_axis=32, action_space="fixation",
                           input_norm="none", groups=("ln_feat",), **kw)
     for p in old.parameters():
         p.data = p.data + 0.1 * torch.randn_like(p)
-    head = GazeHead(feature_dim=8, history=True, **kw)
-    head.load_policy(old.state_dict())
-    x, past = torch.randn(2, 8, 32, 32), torch.rand(2, 3, 2) - 0.5
-    out = head(x, past, torch.randn(2, 1024))
-    assert torch.allclose(out, old(x).flatten(1), atol=1e-6)
-    out[:, 3].sum().backward()
-    assert head.scorer.frontend.gate.grad[1:].abs().sum() > 0 and head.prior_weight.grad.abs() > 0
+    old = old.state_dict()
+
+    def fresh():
+        torch.manual_seed(0)
+        return GazeHead(feature_dim=8, history=True, **kw)
+    r0, r1 = fresh(), fresh()
+    r1.load_policy(old)
+    a, b = r0.scorer.state_dict(), r1.scorer.state_dict()
+    as_r0 = {k for k in b if k.startswith(("head.1.", "frontend.proj.1.", "frontend.norm.1."))}
+    assert {"head.1.weight", "head.1.bias", "frontend.proj.1.weight"} <= as_r0
+    for k in b:
+        if k == "frontend.gate":
+            assert torch.equal(b[k], torch.cat([old[k], a[k][1:]]))
+        else:
+            assert torch.equal(b[k], a[k] if k in as_r0 else old[k]), k
+    assert torch.equal(r1.prior_weight, r0.prior_weight)
     with pytest.raises(ValueError, match="does not fit"):
-        head.load_policy({k: v for k, v in old.state_dict().items() if "enc" not in k})
+        fresh().load_policy({k: v for k, v in old.items() if "enc" not in k})
 
 
 def test_assign_splits_keeps_strata_and_is_nested():

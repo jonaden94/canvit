@@ -56,15 +56,17 @@ class GazeHead(nn.Module):
         return self.scorer(x).flatten(1) + self.prior_weight * log_prior
 
     def load_policy(self, state: dict[str, Tensor]) -> None:
-        """Start from another policy's scorer: the history group (which it lacks) and the centre bias get weight 0."""
+        """Take the inner layers of another policy's scorer. The output layer, the history group (which the policy
+        lacks) and the centre bias's weight stay as initialised, so a fresh head of the same seed differs only in the
+        inner layers."""
         own = self.scorer.state_dict()
-        new = {k for k in own if k.startswith(("frontend.proj.1.", "frontend.norm.1."))}
-        if set(own) - new != set(state):
-            raise ValueError(f"the policy does not fit this scorer: {sorted((set(own) - new) ^ set(state))[:6]} ...")
-        gate = torch.zeros_like(own["frontend.gate"])
-        gate[:1] = state["frontend.gate"]
-        self.scorer.load_state_dict({k: own[k] for k in new} | state | {"frontend.gate": gate})
-        nn.init.zeros_(self.prior_weight)
+        history = {k for k in own if k.startswith(("frontend.proj.1.", "frontend.norm.1."))}
+        if set(own) - history != set(state):
+            odd = sorted((set(own) - history) ^ set(state))
+            raise ValueError(f"the policy does not fit this scorer: {odd[:6]} ...")
+        fresh = history | {k for k in own if k.startswith("head.1.")}  # head.1: the last 1x1 conv, features -> score
+        gate = torch.cat([state["frontend.gate"], own["frontend.gate"][1:]])
+        self.scorer.load_state_dict(state | {k: own[k] for k in fresh} | {"frontend.gate": gate})
 
 
 class CanViTForGaze(nn.Module):

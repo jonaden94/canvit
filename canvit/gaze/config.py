@@ -54,8 +54,8 @@ class GazeConfig:
     block_layers: int = 3
     levels: int = 3
     init_policy: Path | None = None
-    """Start the scorer from the policy in this checkpoint (its ``policy_state``) instead of fresh weights. Inputs it
-    does not know (the history) and the centre bias start with weight 0, so at step 0 it is the loaded policy."""
+    """Start the scorer's INNER layers from the policy in this checkpoint (its ``policy_state``). The output layer, the
+    history input and the centre bias's weight start as in a fresh head of the same seed."""
     seed_ckpt: Path | None = None
     """Start from the WEIGHTS of another gaze run (backbone + policy), fresh optimizer (RunSettings.seed_ckpt)."""
 
