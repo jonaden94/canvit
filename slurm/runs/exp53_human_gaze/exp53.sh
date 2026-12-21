@@ -9,7 +9,7 @@
 #   G  DINOv3 features of the sharp picture + history     EM  as E, training samples mirrored left-right with probability 1/2
 #   EW  as E, weight decay 0.1 (default 0.01)
 #   R0 / R1  arm E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy (same seed, 1-3)
-#   T  arm E's finished run (SEED_CKPT) with the backbone tuned too;  T0 the same extra steps, backbone frozen
+#   T  arm E's finished run (SEED_CKPT, default E's best of this seed) with the backbone tuned too;  T0 the same extra steps, backbone frozen
 # A run continues from its last checkpoint (one per validation) when the same command is submitted again. PART=4000: this job
 # trains at most 4000 steps (of STEPS); AFTER=<jobid>: start when that job has ended. So two jobs of < 2 h make one long run.
 # FRAC=0.1: 10 % of the training pictures. LR, STEPS: one value for all arms, chosen on E.
@@ -56,7 +56,8 @@ case "$ARM" in
           *) echo "REFUSING: no scale measured for seed $SEED"; exit 1 ;; esac
       fi ;;
   T|T0)
-      CFG_SEED_CKPT=${SEED_CKPT:?the finished arm E run of this seed: .../checkpoints/best.pt}
+      # default: arm E's best checkpoint of the same seed (the 4,000-step core run at 3e-3)
+      CFG_SEED_CKPT=${SEED_CKPT:-$LOGS/$RUN_GROUP/exp53-E-lr3e-3-s$SEED-4k/checkpoints/best.pt}
       [ "$ARM" = T0 ] || CFG_BACKBONE_LR=1e-5 ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
