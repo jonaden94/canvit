@@ -7,6 +7,7 @@
 #   B  no picture, history only            C  first glimpse only, no history     D  first glimpse + history
 #   E  the person's glimpses + history     F2 as E, later glimpses from where someone looked on another picture
 #   G  DINOv3 features of the sharp picture + history     EM  as E, training samples mirrored left-right with probability 1/2
+#   EW  as E, weight decay 0.1 (default 0.01)
 #   R0 / R1  arm E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy (same seed, 1-3)
 #   T  arm E's finished run (SEED_CKPT) with the backbone tuned too;  T0 the same extra steps, backbone frozen
 # A run continues from its last checkpoint (one per validation) when the same command is submitted again. PART=4000: this job
@@ -14,7 +15,7 @@
 # FRAC=0.1: 10 % of the training pictures. LR, STEPS: one value for all arms, chosen on E.
 set -euo pipefail
 
-ARM="${ARM:?ARM=B|C|D|E|EM|F2|G|R0|R1|T|T0}"
+ARM="${ARM:?ARM=B|C|D|E|EM|EW|F2|G|R0|R1|T|T0}"
 SEED="${SEED:?SEED=1..3}"
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit commit>}"
 LR="${LR:-1e-4}"
@@ -43,6 +44,7 @@ case "$ARM" in
   D)  CFG_GLIMPSES=start ;;
   E)  ;;
   EM) EXTRA_ARGS="--cfg.mirror $EXTRA_ARGS" ;;  # a plain flag: "--cfg.mirror True" is refused
+  EW) CFG_WEIGHT_DECAY=0.1 ;;
   F2) CFG_GLIMPSES=other_picture ;;
   G)  CFG_FEATURES=dinov3 ;;
   R0|R1)
