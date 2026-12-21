@@ -20,7 +20,7 @@ from canvit.core import Viewpoint
 from canvit.core.patcher.foveated import fix_backbone_retina
 from canvit.core.policy.features import StateEncoder, _lnc
 from canvit.gaze.config import GazeConfig
-from canvit.gaze.data import GRID, EpochOrder, GazeDataset, GazeSet, collate
+from canvit.gaze.data import GRID, EpochOrder, GazeDataset, GazeSet, Mirrored, collate
 from canvit.gaze.model import CanViTForGaze
 from canvit.harness.rollout import GlimpseOut, TaskLoss
 from canvit.harness.rollout.episode import consumes_full_image
@@ -82,6 +82,14 @@ class BoundGazeTask:
         cell = self.cell[:, t + 1].clamp(min=0)[:, None]
         logp = torch.log_softmax(scores.float() + self.log_count, -1).gather(1, cell)[:, 0]
         return logp, self.log_bias.gather(1, cell)[:, 0], rows
+
+    def side_mass(self, readout) -> tuple[Tensor, Tensor]:
+        """Of fixation t + 1: the predicted probability of a cell strictly left / right of fixation t's cell column."""
+        t, scores = readout
+        p = torch.softmax(scores.float() + self.log_count, -1).view(-1, GRID, GRID).sum(1)  # [B, columns]
+        col = (self.cell[:, t].clamp(min=0) % GRID)[:, None]
+        c = torch.arange(GRID, device=p.device)[None]
+        return (p * (c < col)).sum(1), (p * (c > col)).sum(1)
 
     def step_loss(self, readout) -> TaskLoss:
         """Scaled so that the rollout's mean over glimpses is the mean over the batch's fixations (nats)."""
@@ -154,7 +162,12 @@ class GazeRunTask:
                 self._tables[(s, h, w)] = tuple(torch.tensor(v, dtype=torch.float32, device=batch["hw"].device)
                                                 for v in (n, b))
             rows.append(self._tables[(s, h, w)])
-        return torch.stack([r[0] for r in rows]), torch.stack([r[1] for r in rows])
+        n, b = torch.stack([r[0] for r in rows]), torch.stack([r[1] for r in rows])
+        if "mirror" in batch and bool(batch["mirror"].any()):  # a mirrored sample has the mirrored tables
+            m = batch["mirror"].to(n.device)[:, None]
+            flip = lambda x: x.view(-1, GRID, GRID).flip(-1).reshape(len(x), -1)  # noqa: E731
+            n, b = torch.where(m, flip(n), n), torch.where(m, flip(b), b)
+        return n, b
 
     def dataset(self, k: int, split: str, fraction: float = 1.0) -> GazeDataset:
         c, s = self.cfg, self.sets[k]
@@ -167,7 +180,9 @@ class GazeRunTask:
         c = self.cfg
         train = ConcatDataset([self.dataset(k, "train", c.train_fraction) for k in range(len(self.sets))])
         log.info("training scanpaths: %s", [len(d) for d in train.datasets])
-        order = EpochOrder(len(train), batch_size=c.batch_size, seed=c.seed, start_step=self._start_step)
+        order = EpochOrder(len(train), batch_size=c.batch_size, seed=c.seed, start_step=self._start_step, mirror=c.mirror)
+        if c.mirror:
+            train = Mirrored(train)
         loader = DataLoader(train, batch_size=c.batch_size, sampler=order, drop_last=True, num_workers=c.num_workers,
                             collate_fn=collate, pin_memory=True, persistent_workers=c.num_workers > 0,
                             generator=torch.Generator().manual_seed(c.seed))
@@ -310,7 +325,7 @@ class GazeRunTask:
         if device.type == "cuda" and self.cfg.amp:
             bf16 = torch.cuda.get_device_capability(device) >= (8, 0)
             amp = torch.autocast("cuda", dtype=torch.bfloat16 if bf16 else torch.float16)
-        keys = ("set", "picture", "subject", "scanpath", "t", "logp", "bias")
+        keys = ("set", "picture", "subject", "scanpath", "t", "logp", "bias", "p_left", "p_right", "col_from", "col_to")
         rows: dict[str, list[np.ndarray]] = {k: [] for k in keys}
         for batch in val_loader:
             batch = self._to_device(batch, device)
@@ -322,6 +337,11 @@ class GazeRunTask:
                 rows["t"].append(np.full(int(ok.sum()), r[0] + 1))
                 rows["logp"].append(logp[ok].cpu().numpy())
                 rows["bias"].append(bias[ok].cpu().numpy())
+                left, right = bound.side_mass(r)
+                rows["p_left"].append(left[ok].cpu().numpy())
+                rows["p_right"].append(right[ok].cpu().numpy())
+                for k, dt in (("col_from", 0), ("col_to", 1)):  # the person's cell columns of fixations t and t + 1
+                    rows[k].append((batch["cell"][:, r[0] + dt].clamp(min=0) % GRID)[ok].cpu().numpy())
         model.head.train(was)
         r = {k: np.concatenate(v) for k, v in rows.items()}
         if self.cfg.save_scores is not None:

@@ -39,6 +39,9 @@ class GazeConfig:
     """Use fixations 0..max_fixations-1; 0 is input only, so the rest are predicted."""
     start: Literal["fixation", "centre"] = "fixation"
     """Where glimpse 0 lands: the person's fixation 0, or the picture centre (as the search / distill rollouts do)."""
+    mirror: bool = False
+    """Training only: each epoch shows every training scanpath left-right mirrored with probability 1/2 (scene image,
+    fixations, glimpse places, target cells and the per-cell tables together); the coins depend on (seed, epoch) only."""
 
     # --- what the policy sees
     features: Literal["canvas", "dinov3"] = "canvas"

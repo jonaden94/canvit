@@ -207,18 +207,84 @@ def test_train_fraction_takes_pictures(pool):
     assert set(s.picture[s.indices("train", 0.5)]) == {0, 1, 2}
 
 
+def test_a_mirrored_sample_is_the_sample_of_the_mirrored_picture(pool, tmp_path):
+    """mirror_sample of a scanpath = the sample the pipeline makes from the left-right flipped picture and gaze (x -> w - x)."""
+    import pysaliency
+    from pysaliency.datasets import ScanpathFixations, Scanpaths
+
+    from canvit.gaze.data import GRID, mirror_sample
+    from canvit.scanpath.data import pixel_to_scene
+    for name in ("A", "B"):
+        st = pysaliency.read_hdf5(str(pool / name / "stimuli.hdf5"))
+        sp = pysaliency.read_hdf5(str(pool / name / "fixations.hdf5")).scanpaths
+        d = tmp_path / name
+        d.mkdir()
+        files = []
+        for i, f in enumerate(st.filenames):
+            files.append(str(d / f"{i}.png"))
+            Image.open(f).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(files[-1])
+        w = st.sizes[0][1]
+        L = np.asarray(sp.length)
+        pysaliency.FileStimuli(files).to_hdf5(str(d / "stimuli.hdf5"))
+        ScanpathFixations(Scanpaths(xs=[w - np.asarray(sp.xs[i][:n]) for i, n in enumerate(L)],
+                                    ys=[np.asarray(sp.ys[i][:n]) for i, n in enumerate(L)], ts=[np.arange(n) for n in L],
+                                    n=np.asarray(sp.n), subject=np.asarray(sp.subject),
+                                    scanpath_attributes={k: np.asarray(sp.scanpath_attributes[k]) for k in ("split", "picture", "order")})
+                          ).to_hdf5(str(d / "fixations.hdf5"))
+    plain, flipped = _task(pool).dataset(0, "train"), _task(tmp_path).dataset(0, "train")
+    plain_b, flipped_b = _task(pool).dataset(1, "train"), _task(tmp_path).dataset(1, "train")
+    n_cells = 0
+    for a, b in ((plain, flipped), (plain_b, flipped_b)):
+        for k in range(len(a)):
+            m, f = mirror_sample(a[k]), b[k]
+            assert torch.allclose(m["image"], f["image"], atol=1e-4)
+            for key in ("fix", "places", "content"):
+                assert torch.allclose(m[key], f[key], atol=1e-5), key
+            # the target is the cell of the fixation's PIXEL centre; where that centre lies on a cell border, the two
+            # pictures may round to different sides (a tie of the pixel -> cell rule, not of the mirroring)
+            i = int(b.indices[k])
+            px = torch.tensor(np.floor(b.data.xy(i, b.max_fix)) + 0.5, dtype=torch.float32)
+            u = (pixel_to_scene(px, hw=b.data.size(i), scene=b.scene)[:, 0] + 1) / 2 * GRID
+            on_edge = (u - torch.round(u)).abs() < 1e-4
+            assert torch.equal(m["cell"][~on_edge], f["cell"][~on_edge])
+            n_cells += int((~on_edge).sum())
+            assert bool(m["mirror"]) and not bool(f["mirror"])
+            back = mirror_sample(m)
+            assert torch.equal(back["image"], a[k]["image"]) and torch.equal(back["cell"], a[k]["cell"])
+    assert n_cells > 50
+
+
+def test_mirrored_rows_get_mirrored_tables_and_the_order_only_adds_coins(pool):
+    from canvit.gaze.data import GRID, EpochOrder, collate, mirror_sample
+    task = _task(pool)
+    d = task.dataset(0, "train")
+    plain = collate([d[k] for k in range(4)])
+    mixed = collate([mirror_sample(d[k]) if k % 2 else d[k] for k in range(4)])
+    for x, y in zip(task.cell_tables(plain), task.cell_tables(mixed)):
+        assert torch.equal(x[0::2], y[0::2])
+        assert torch.equal(x[1::2].view(-1, GRID, GRID).flip(-1).reshape(2, -1), y[1::2])
+    n = 50
+    for epoch_start in (0, 7):  # start_step 7 of 12 per epoch: epoch 0, skip 7 batches of 4
+        a = list(EpochOrder(n, batch_size=4, seed=3, start_step=epoch_start))
+        b = list(EpochOrder(n, batch_size=4, seed=3, start_step=epoch_start, mirror=True))
+        assert a == np.random.default_rng((3, 0)).permutation(n)[epoch_start * 4:].tolist()  # unchanged without mirror
+        assert [k % n for k in b] == a and 0 < sum(k >= n for k in b) < len(b)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
 @pytest.mark.parametrize("cut", ["limit", "split"])
-def test_a_resumed_run_ends_as_the_uninterrupted_one(pool, tmp_path, cut):
+def test_a_resumed_run_ends_as_the_uninterrupted_one(pool, tmp_path, cut, mirror):
     """12 steps of 9 per epoch, interrupted after step 5: killed at step 8 (the time limit), or split in two jobs. Same
-    training batches, weights, optimizer and learning-rate schedule as without the interruption."""
+    training batches (and mirror coins), weights, optimizer and learning-rate schedule as without the interruption."""
     def go(where, n_steps=12, die_at=None):
-        task, seen = _task(pool, max_steps=12, warmup_steps=3), []
+        task, seen = _task(pool, max_steps=12, warmup_steps=3, mirror=mirror), []
         images = task.batch_images
 
         def batch_images(batch, device):
             if len(seen) == die_at:
                 raise KeyboardInterrupt
-            seen.append(list(zip(batch["set"].tolist(), batch["picture"].tolist(), batch["subject"].tolist())))
+            seen.append(list(zip(batch["set"].tolist(), batch["picture"].tolist(), batch["subject"].tolist(),
+                                 batch["mirror"].tolist())))
             return images(batch, device)
         task.batch_images = batch_images
         run(task=task, spec=task.default_spec(),

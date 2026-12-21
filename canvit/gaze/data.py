@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import Tensor
 from torch.utils.data import Dataset, Sampler
 
 from canvit.gaze.centre_bias import CentreBias
@@ -92,16 +93,43 @@ class GazeDataset(Dataset):
             places[0] = 0.0
         cell = _pixel_cells(*hw, self.scene, GRID)[0][px[:, 1].astype(int), px[:, 0].astype(int)]
         return s | {"fix": fix, "places": places, "cell": torch.from_numpy(cell), "n_fix": torch.tensor(L),
+                    "mirror": torch.tensor(False),
                     "set": torch.tensor(self.set_id), "picture": torch.tensor(int(self.data.picture[i])),
                     "subject": torch.tensor(int(self.data.subject[i]))}
 
 
+def mirror_sample(s: dict) -> dict:
+    """The sample seen in a mirror: scene x -> -x for the image, fixations, places and content box, cell column c ->
+    GRID - 1 - c (the scene grid is symmetric, so this is the mirrored fixation's own cell)."""
+    def flip_x(xy: Tensor) -> Tensor:
+        return torch.stack([-xy[..., 0], xy[..., 1]], -1)
+    x0, y0, x1, y1 = s["content"].unbind(-1)
+    cell = s["cell"]
+    cell = torch.where(cell >= 0, cell // GRID * GRID + (GRID - 1 - cell % GRID), cell)
+    return s | {"image": s["image"].flip(-1), "fix": flip_x(s["fix"]), "places": flip_x(s["places"]),
+                "content": torch.stack([-x1, y0, -x0, y1], -1), "cell": cell, "mirror": torch.tensor(True)}
+
+
+class Mirrored(Dataset):
+    """Index k < n: sample k of ``base``; k >= n: sample k - n, mirrored (``EpochOrder(mirror=True)`` picks them)."""
+
+    def __init__(self, base: Dataset):
+        self.base, self.n = base, len(base)
+
+    def __len__(self) -> int:
+        return 2 * self.n
+
+    def __getitem__(self, k: int) -> dict:
+        return mirror_sample(self.base[k - self.n]) if k >= self.n else self.base[k]
+
+
 class EpochOrder(Sampler[int]):
     """Shuffled indices of one epoch per iteration; each epoch's order depends only on (seed, epoch). A run resumed at
-    ``start_step`` therefore sees the batches the uninterrupted run would have seen from there on."""
+    ``start_step`` therefore sees the batches the uninterrupted run would have seen from there on. ``mirror``: each
+    index k becomes k + n with probability 1/2 (``Mirrored``), the coins drawn after the order from the same generator."""
 
-    def __init__(self, n: int, *, batch_size: int, seed: int, start_step: int = 0):
-        self.n, self.seed = n, seed
+    def __init__(self, n: int, *, batch_size: int, seed: int, start_step: int = 0, mirror: bool = False):
+        self.n, self.seed, self.mirror = n, seed, mirror
         self.epoch, skip = divmod(start_step, n // batch_size)  # the loader drops the last incomplete batch
         self.skip = skip * batch_size
 
@@ -109,7 +137,11 @@ class EpochOrder(Sampler[int]):
         return self.n
 
     def __iter__(self):
-        order = np.random.default_rng((self.seed, self.epoch)).permutation(self.n)[self.skip:]
+        rng = np.random.default_rng((self.seed, self.epoch))
+        order = rng.permutation(self.n)
+        if self.mirror:
+            order = order + self.n * rng.integers(0, 2, self.n)
+        order = order[self.skip:]
         self.epoch, self.skip = self.epoch + 1, 0
         yield from order.tolist()
 
