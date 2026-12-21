@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset, Sampler
 
-from canvit.gaze.centre_bias import CentreBias
+from canvit.gaze.centre_bias import CentreBias, LeaveOnePictureOut
 from canvit.gaze.pool import SPLITS
 from canvit.scanpath.data import ScanpathDataset, clip_to_stimuli, pixel_to_scene
 from canvit.scanpath.models import _pixel_cells
@@ -20,7 +20,7 @@ GRID = 32
 
 class GazeSet:
     """One set of the pool (pysaliency stimuli + scanpaths) with its split, and the centre bias of its training
-    pictures (of ``prior_from`` if the set has none, e.g. a test-only set)."""
+    pictures (a set without any, e.g. the test-only OSIE: leave one picture out over all its pictures)."""
 
     def __init__(self, pool: Path, name: str):
         import pysaliency
@@ -47,14 +47,16 @@ class GazeSet:
         h, w = self.stimuli.sizes[int(self.fixations.scanpaths.n[i])][:2]
         return int(h), int(w)
 
-    def centre_bias(self, max_fixations: int, fraction: float = 1.0) -> CentreBias:
+    def centre_bias(self, max_fixations: int, fraction: float = 1.0) -> CentreBias | LeaveOnePictureOut:
+        """From the training pictures; a set without any (test-only, e.g. OSIE): leave one picture out over all its pictures."""
+        train = self.indices("train", fraction)
         rel, pic = [], []
-        for i in self.indices("train", fraction):
+        for i in train if len(train) else range(len(self.split)):
             h, w = self.size(i)
             xy = self.xy(i, max_fixations)[1:]  # fixation 0 is never predicted
             rel.append(xy / (w, h))
             pic.append(np.full(len(xy), self.picture[i]))
-        return CentreBias(np.concatenate(rel), np.concatenate(pic))
+        return (CentreBias if len(train) else LeaveOnePictureOut)(np.concatenate(rel), np.concatenate(pic))
 
 
 class GazeDataset(Dataset):

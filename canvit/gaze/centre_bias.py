@@ -59,3 +59,37 @@ class CentreBias(pysaliency.Model):
     def _log_density(self, stimulus):
         h, w = as_stimulus(stimulus).size
         return self.pixel_log_density(int(h), int(w))
+
+
+def _cell_log_prob(density: np.ndarray, h: int, w: int, scene: int, grid: int) -> np.ndarray:
+    """CentreBias.cell_log_prob for any [BINS, BINS] density."""
+    y, x = ((np.arange(n) + 0.5) / n * BINS - 0.5 for n in (h, w))
+    yy, xx = np.meshgrid(y, x, indexing="ij")
+    d = map_coordinates(density, [yy, xx], order=1, mode="nearest")
+    cell, _ = _pixel_cells(h, w, scene, grid)
+    p = np.bincount(cell.ravel(), weights=(d / d.sum()).ravel(), minlength=grid * grid)
+    with np.errstate(divide="ignore"):
+        return np.log(p)
+
+
+class LeaveOnePictureOut:
+    """Centre bias of a set without training pictures (a test-only set such as OSIE): for picture p, the KDE of the fixations on
+    all OTHER pictures of the set. Bandwidth and uniform part are chosen once, by CentreBias's picture-grouped cross-validation."""
+
+    per_picture = True
+
+    def __init__(self, rel: np.ndarray, picture: np.ndarray):
+        cb = CentreBias(rel, picture)
+        self.bandwidth, self.eps, self.cv_bits = cb.bandwidth, cb.eps, cb.cv_bits
+        ij = np.clip((rel * BINS).astype(int), 0, BINS - 1)
+        self._ij, self._picture = ij, picture
+        self._total = np.histogram2d(ij[:, 1], ij[:, 0], bins=BINS, range=[[0, BINS]] * 2)[0]
+
+    def density(self, picture: int) -> np.ndarray:
+        own = self._ij[self._picture == picture]
+        hist = self._total - np.histogram2d(own[:, 1], own[:, 0], bins=BINS, range=[[0, BINS]] * 2)[0]
+        return _density(hist, self.bandwidth, self.eps)
+
+    @lru_cache(maxsize=2048)  # noqa: B019 -- one instance per set
+    def cell_log_prob(self, h: int, w: int, scene: int, grid: int, picture: int) -> np.ndarray:
+        return _cell_log_prob(self.density(picture), h, w, scene, grid)

@@ -20,12 +20,12 @@ CPU = torch.device("cpu")
 
 @pytest.fixture(scope="module")
 def pool(tmp_path_factory):
-    """Two sets, 10 pictures each, 3 people; 2-6 fixations per scanpath."""
+    """Two sets, 10 pictures each, 3 people; 2-6 fixations per scanpath. Plus C: test pictures only (as OSIE)."""
     import pysaliency
     from pysaliency.datasets import ScanpathFixations, Scanpaths
     root = tmp_path_factory.mktemp("pool")
     rng = np.random.default_rng(0)
-    for name, (h, w) in {"A": (60, 80), "B": (70, 50)}.items():
+    for name, (h, w) in {"A": (60, 80), "B": (70, 50), "C": (60, 80)}.items():
         d = root / name
         d.mkdir()
         files = []
@@ -34,7 +34,7 @@ def pool(tmp_path_factory):
             Image.fromarray(rng.integers(0, 255, (h, w, 3), dtype=np.uint8)).save(files[-1])
         pic = np.repeat(np.arange(10), 3)
         L = rng.integers(2, 7, len(pic))
-        split = np.where(pic < 6, 0, np.where(pic < 8, 1, 2))
+        split = np.where(pic < 6, 0, np.where(pic < 8, 1, 2)) if name != "C" else np.full(len(pic), 2)
         sp = Scanpaths(xs=[rng.uniform(0, w, n) for n in L], ys=[rng.uniform(0, h, n) for n in L],
                        ts=[np.arange(n) for n in L], n=pic, subject=np.tile(np.arange(3), 10),
                        scanpath_attributes={"split": split, "picture": pic, "order": (pic % 6) / 6})
@@ -269,6 +269,37 @@ def test_mirrored_rows_get_mirrored_tables_and_the_order_only_adds_coins(pool):
         b = list(EpochOrder(n, batch_size=4, seed=3, start_step=epoch_start, mirror=True))
         assert a == np.random.default_rng((3, 0)).permutation(n)[epoch_start * 4:].tolist()  # unchanged without mirror
         assert [k % n for k in b] == a and 0 < sum(k >= n for k in b) < len(b)
+
+
+def test_a_test_only_set_gets_a_leave_one_picture_out_centre_bias(pool):
+    """OSIE-like set (no training pictures): picture p's centre bias is the KDE of the OTHER pictures' fixations, scored per picture."""
+    from contextlib import nullcontext
+
+    from canvit.gaze.centre_bias import CentreBias, LeaveOnePictureOut, _cell_log_prob, _density
+    from canvit.gaze.data import GRID, collate
+    rng = np.random.default_rng(1)
+    rel, pic = rng.uniform(0.2, 0.8, (300, 2)), np.repeat(np.arange(10), 30)
+    cb, loo = CentreBias(rel, pic), LeaveOnePictureOut(rel, pic)
+    assert np.allclose(_cell_log_prob(cb.density, 60, 80, 224, GRID), cb.cell_log_prob(60, 80, 224, GRID))
+    for p in (0, 7):
+        others = np.clip((rel[pic != p] * 128).astype(int), 0, 127)
+        hist = np.histogram2d(others[:, 1], others[:, 0], bins=128, range=[[0, 128]] * 2)[0]
+        assert np.allclose(loo.density(p), _density(hist, loo.bandwidth, loo.eps))
+        lp = loo.cell_log_prob(60, 80, 224, GRID, p)
+        assert np.isclose(np.exp(lp[np.isfinite(lp)]).sum(), 1.0)
+    assert not np.allclose(loo.cell_log_prob(60, 80, 224, GRID, 0), loo.cell_log_prob(60, 80, 224, GRID, 7))
+    task = _task(pool, sets=("C",), eval_split="test")
+    task.sets  # noqa: B018 -- builds the sets and their centre biases
+    assert getattr(task.bias[0], "per_picture", False)
+    model, _ = task.build_model(CPU)
+    model.eval()
+    d = task.dataset(0, "test")
+    batch = collate([d[k] for k in range(len(d))])
+    _, bias = task.cell_tables(batch)
+    pics = batch["picture"].tolist()
+    a, b = pics.index(0), pics.index(5)
+    assert not torch.equal(bias[a], bias[b])  # each picture its own
+    replay(task, model, batch, nullcontext())  # and the model scores it
 
 
 @pytest.mark.parametrize("mirror", [False, True])

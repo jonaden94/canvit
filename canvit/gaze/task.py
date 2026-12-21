@@ -154,14 +154,16 @@ class GazeRunTask:
     def cell_tables(self, batch) -> tuple[Tensor, Tensor]:
         """[B, G*G] log pixels per cell and log centre-bias probability per cell (-inf: no picture there)."""
         rows = []
-        for s, (h, w) in zip(batch["set"].tolist(), batch["hw"].tolist()):
-            if (s, h, w) not in self._tables:
+        for s, (h, w), p in zip(batch["set"].tolist(), batch["hw"].tolist(), batch["picture"].tolist()):
+            per_picture = getattr(self.bias[s], "per_picture", False)  # a test-only set: leave this picture out
+            key = (s, h, w, p) if per_picture else (s, h, w)
+            if key not in self._tables:
                 with np.errstate(divide="ignore"):
                     n = np.log(_pixel_cells(h, w, self.cfg.scene_size, GRID)[1])
-                b = self.bias[s].cell_log_prob(h, w, self.cfg.scene_size, GRID)
-                self._tables[(s, h, w)] = tuple(torch.tensor(v, dtype=torch.float32, device=batch["hw"].device)
-                                                for v in (n, b))
-            rows.append(self._tables[(s, h, w)])
+                args = (h, w, self.cfg.scene_size, GRID) + ((p,) if per_picture else ())
+                b = self.bias[s].cell_log_prob(*args)
+                self._tables[key] = tuple(torch.tensor(v, dtype=torch.float32, device=batch["hw"].device) for v in (n, b))
+            rows.append(self._tables[key])
         n, b = torch.stack([r[0] for r in rows]), torch.stack([r[1] for r in rows])
         if "mirror" in batch and bool(batch["mirror"].any()):  # a mirrored sample has the mirrored tables
             m = batch["mirror"].to(n.device)[:, None]
