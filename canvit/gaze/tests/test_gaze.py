@@ -10,7 +10,7 @@ from PIL import Image
 from canvit.core.policy.net import ViewpointScorer
 from canvit.gaze.config import GazeConfig
 from canvit.gaze.model import HISTORY_CHANNELS, CanViTForGaze, GazeHead, history_maps
-from canvit.gaze.pool import assign_splits
+from canvit.gaze.pool import assign_splits, deepgaze_blocks, fold_split
 from canvit.gaze.task import GazeRunTask, replay
 from canvit.harness.run import RunSettings, run
 from canvit.search.tests.test_search_task import _FOVEATED
@@ -200,6 +200,23 @@ def test_other_picture_glimpses_come_from_another_picture(pool):
         s = d[k]
         assert torch.equal(s["places"][0], s["fix"][0])
         assert len(s["fix"]) < 2 or not torch.allclose(s["places"][1:], s["fix"][1:])
+
+
+@pytest.mark.parametrize("n", [1003, 37])
+def test_deepgaze_folds_are_pysaliencys(n):
+    """Each fold's train / val / test pictures = pysaliency's crossval_split (DeepGaze III's MIT1003 folds)."""
+    import pysaliency
+    from pysaliency.filter_datasets import crossval_split
+    stimuli = pysaliency.Stimuli([np.full((2, 2), i, np.uint16) for i in range(n)])
+    fixations = pysaliency.Fixations.create_without_history(np.zeros(n), np.zeros(n), np.arange(n))
+    block = deepgaze_blocks(n)
+    if n == 1003:
+        assert np.bincount(block).tolist() == [101] * 9 + [94]
+    for k in range(10):
+        ours = fold_split(block, k)
+        for s, name in enumerate(("train", "val", "test")):
+            st, _ = crossval_split(stimuli, fixations, 10, k, split=name)
+            assert sorted(int(x[0, 0]) for x in st.stimuli) == np.flatnonzero(ours == s).tolist()
 
 
 def test_train_fraction_takes_pictures(pool):

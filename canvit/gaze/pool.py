@@ -1,6 +1,8 @@
 """Build the free-viewing scanpath pool the ``gaze`` task trains and tests on.
 
     python -m canvit.gaze.pool <human_scanpaths>/_pysaliency <out dir>
+    python -m canvit.gaze.pool mit1003 <MIT1003_initial_fix folder> <out dir> [<split lists folder>]
+        (DeepGaze III's 10 folds, one set each; plus one set from train/val/test.txt lists)
 
 One folder per set (``stimuli.hdf5``, ``fixations.hdf5``; pysaliency format, pictures referenced where they lie), and
 ``splits.json`` (the readable list). Every scanpath carries, as pysaliency scanpath attributes:
@@ -162,6 +164,71 @@ def build_set(name: str, src: Path, out: Path, *, exclude_coco: set[int]) -> dic
     return rec
 
 
+def deepgaze_blocks(n: int, folds: int = 10) -> np.ndarray:
+    """[n] cross-validation block of each picture, cut as ``pysaliency.filter_datasets.crossval_split(random=True)`` cuts
+    them (DeepGaze III's MIT1003 folds): indices shuffled by ``RandomState(42)``, blocks of ``ceil(n / folds)``."""
+    inds = list(range(n))
+    np.random.RandomState(seed=42).shuffle(inds)
+    size = int(np.ceil(n / folds))
+    block = np.empty(n, int)
+    block[inds] = np.arange(n) // size
+    return block
+
+
+def fold_split(block: np.ndarray, k: int, folds: int = 10) -> np.ndarray:
+    """[n] split per picture in fold k (``get_crossval_folds``): test = block k, val = block k - 1, train = the rest."""
+    return np.where(block == k, 2, np.where(block == (k - 1) % folds, 1, 0))
+
+
+def build_mit1003_folds(src: Path, out: Path, folds: int = 10, lists: Path | None = None, name: str = "scandiff") -> dict:
+    """MIT1003 (pysaliency, with the forced start fixation) as one pool set per DeepGaze fold, ``MIT1003_f<k>``: all
+    pictures and scanpaths with >= 2 fixations, split by ``fold_split``; ``picture`` = the picture's index (DeepGaze's
+    folds are kept as they are, near-duplicates included); ``order`` = rank in a seeded shuffle of the split's pictures.
+    ``lists``: a folder with train.txt / val.txt / test.txt (picture file names; e.g. the ScanDiff split Valentin uses)
+    adds the set ``MIT1003_<name>``."""
+    import pysaliency
+    stimuli = pysaliency.read_hdf5(str(src / "stimuli.hdf5"))
+    sp = pysaliency.read_hdf5(str(src / "fixations.hdf5")).scanpaths
+    files = [str(Path(f).resolve()) for f in stimuli.filenames]
+    n = np.asarray(sp.n).astype(int)
+    keep = np.flatnonzero(np.asarray(sp.length) >= 2)
+    block = deepgaze_blocks(len(files), folds)
+    rows = {"xs": [np.asarray(sp.xs[i][:sp.length[i]], float) for i in keep],
+            "ys": [np.asarray(sp.ys[i][:sp.length[i]], float) for i in keep],
+            "n": n[keep].tolist(), "subject": np.asarray(sp.subject)[keep].astype(int).tolist()}
+    names = [Path(f).stem for f in files]
+    record = {"source": str(src), "folds": folds, "left_out_scanpaths": {"fewer than 2 fixations": int(len(n) - len(keep))},
+              "block": {nm: int(b) for nm, b in zip(names, block)}, "counts": {}}
+
+    def write(name: str, split: np.ndarray) -> None:
+        order = np.zeros(len(files))
+        rng = np.random.default_rng(SEED)
+        for s in range(3):
+            pics = np.flatnonzero(split == s)
+            rng.shuffle(pics)
+            order[pics] = (np.arange(len(pics)) + 0.5) / len(pics)
+        extra = {"picture": n[keep].tolist(), "split": split[n[keep]].tolist(), "order": order[n[keep]].tolist(),
+                 "study": [0] * len(keep), "mirrored": [0] * len(keep), "source_scanpath": keep.tolist()}
+        _write(out / name, files, rows, extra)
+        s = split[n[keep]]
+        record["counts"][name] = {SPLITS[j]: {"pictures": int((split == j).sum()), "scanpaths": int((s == j).sum())}
+                                  for j in range(3)}
+
+    for k in range(folds):
+        write(f"MIT1003_f{k}", fold_split(block, k, folds))
+    if lists is not None:
+        at = {Path(f).name: i for i, f in enumerate(files)}
+        split = np.full(len(files), -1)
+        for j, part in enumerate(SPLITS):
+            for line in (lists / f"{part}.txt").read_text().split():
+                split[at[line]] = j
+        if (split < 0).any():
+            raise ValueError(f"{int((split < 0).sum())} pictures in no list of {lists}")
+        write(f"MIT1003_{name}", split)
+        record[f"lists_{name}"] = str(lists)
+    return record
+
+
 def main(src: str, out: str) -> None:
     src_, out_ = Path(src).resolve(), Path(out).resolve()
     if out_.exists():
@@ -175,5 +242,17 @@ def main(src: str, out: str) -> None:
         print(n, json.dumps({k: v for k, v in r.items() if k != "pictures"}, indent=1))
 
 
+def main_mit1003(src: str, out: str, lists: str | None = None) -> None:
+    src_, out_ = Path(src).resolve(), Path(out).resolve()
+    if out_.exists():
+        raise SystemExit(f"{out_} exists; delete it to rebuild")
+    record = build_mit1003_folds(src_, out_, lists=Path(lists).resolve() if lists else None)
+    (out_ / "splits.json").write_text(json.dumps(record, indent=1))
+    print(json.dumps({k: v for k, v in record.items() if k != "block"}, indent=1))
+
+
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if sys.argv[1] == "mit1003":
+        main_mit1003(*sys.argv[2:])
+    else:
+        main(*sys.argv[1:])
