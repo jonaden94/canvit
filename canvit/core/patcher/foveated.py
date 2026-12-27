@@ -570,10 +570,11 @@ class FoveatedPatcher(Patcher):
 
 
 def fix_backbone_retina(model: Any, retina: str | None, source: Any) -> None:
-    """A downstream task's ``--cfg.retina``: a multi-retina backbone (``model.canvit.patcher``)
-    is used through the named retina only, fixed for training AND eval (the rollout engine then
-    draws none); required for such a backbone, refused for a single-retina one."""
-    patcher = model.canvit.patcher
+    """A downstream task's ``--cfg.retina``: a multi-retina backbone (``model.canvit.patcher``, or
+    ``model.patcher`` for distill's model) is used through the named retina only, fixed for training
+    AND eval (the rollout engine then draws none); required for such a backbone, refused for a
+    single-retina one."""
+    patcher = getattr(model, "canvit", model).patcher
     if getattr(patcher, "n_retinas", 1) > 1:
         names = patcher.retina_names
         if retina not in names:

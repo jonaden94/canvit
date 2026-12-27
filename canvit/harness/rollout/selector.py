@@ -107,6 +107,12 @@ class PolicySelector:
     the fixation action space (one score per map cell). Off (default): byte-identical."""
     efcopy_sigma: float | None = None
     """The bump's sigma in scene units ([-1, 1]); None = one policy-grid cell (2 / grid)."""
+    history: bool = False
+    """Append the gaze head's fixation history (``core.policy.features.history_maps`` of every glimpse centre of this
+    rollout so far, t0's included) as the scorer's last ``HISTORY_CHANNELS`` channels (``JointPolicyConfig.history``).
+    Off (default): byte-identical to before, no extra state."""
+    _past: list = field(default_factory=list, init=False, repr=False)
+    # every glimpse centre (cy, cx) of this rollout (history); init=False as _last_centres
     _last_centres: Tensor | None = field(default=None, init=False, repr=False)
     # the current fixation (efference_copy); init=False: a dataclasses.replace copy (deploy_selector)
     # starts empty, so nothing from training leaks into a deploy rollout
@@ -118,6 +124,7 @@ class PolicySelector:
             self.encoder.reset()  # type: ignore[attr-defined]
         self.last_aux = None
         self._last_centres = None
+        self._past = []
         return self.fallback.start_rollout(t0_type=t0_type, batch_size=batch_size, device=device)
 
     def scorer_input(self, feats: Tensor, centres: Tensor | None, task_map: Tensor | None = None) -> Tensor:
@@ -160,6 +167,16 @@ class PolicySelector:
         evaluation): the efference copy must show where the model looks, not what it proposed."""
         if self.efference_copy:
             self._last_centres = centres.detach()
+        if self.history and self._past:
+            self._past[-1] = centres.detach()
+
+    def history_input(self, feats: Tensor) -> Tensor:
+        """``feats`` [B, C, G, G] with the history maps of this rollout's glimpse centres so far appended."""
+        from canvit.core.policy.features import history_maps
+        B = feats.shape[0]
+        past = torch.stack(self._past, 1) if self._past else torch.zeros(B, 0, 2, device=feats.device)
+        maps = history_maps(past.to(feats.device).float().flip(-1), grid=feats.shape[-1])  # (cy, cx) -> (x, y)
+        return torch.cat([feats, maps.to(feats.dtype)], dim=1)
 
     def select(
         self,
@@ -177,6 +194,8 @@ class PolicySelector:
             )
             if self.efference_copy:
                 self._last_centres = full.centers.detach()
+            if self.history:
+                self._past.append(full.centers.detach())
             return full
         if self.feats_detached:  # cut the backbone from the policy graph (scorer still learns)
             with torch.no_grad():
@@ -190,6 +209,8 @@ class PolicySelector:
             feats = self.scorer_input(feats, self._last_centres, tmap)
         elif self.efference_copy:
             feats = self.scorer_input(feats, self._last_centres)
+        elif self.history:
+            feats = self.history_input(feats)
         # `ctx` may be None on this path (callers that never start a rollout, e.g. the
         # select_bn_eval tests): the historical code never read it here, so neither may this.
         cond_fn = getattr(ctx, "cond", None)
@@ -236,6 +257,8 @@ class PolicySelector:
         acts = self.vp_flat[idx]
         if self.efference_copy:
             self._last_centres = acts[:, :2].detach()
+        if self.history:
+            self._past.append(acts[:, :2].detach())
         scales = acts[:, 2].contiguous()
         if self.fallback.is_foveated:
             # FIXATION action space: the candidate table's scale column is a hardcoded 1.0

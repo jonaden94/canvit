@@ -40,6 +40,31 @@ def efference_copy_map(centres: Tensor, grid: int, sigma: float) -> Tensor:
     return torch.exp(-(dy * dy + dx * dx) / (2.0 * sigma * sigma)).unsqueeze(1)
 
 
+LAST = 4
+HISTORY_CHANNELS = 3 * LAST + 2
+HISTORY = f"history:{HISTORY_CHANNELS}"
+"""The fixation-history group of the gaze head (``gaze.model.GazeHead``) and of an RL policy built like it
+(``JointPolicyConfig.history``): ``history_maps`` of the past fixations, appended by the caller."""
+
+
+def history_maps(past: Tensor, grid: int = POLICY_GRID, last_only: bool = False) -> Tensor:
+    """[B, t, 2] past fixations (scene (x, y), oldest first) -> [B, HISTORY_CHANNELS, grid, grid]: for each of the last
+    LAST, newest first, every cell's distance, dx, dy to it (0 everywhere if there is none); a Gaussian bump (one cell
+    wide) at EVERY past fixation, summed; and the number of past fixations / 10.
+    ``last_only``: everything from the last LAST fixations only (bumps of those, count capped at LAST), i.e. the
+    fixation history DeepGaze III gets."""
+    if last_only:
+        past = past[:, -LAST:]
+    B, t, _ = past.shape
+    c = (torch.arange(grid, device=past.device, dtype=torch.float32) + 0.5) * (2.0 / grid) - 1.0
+    cells = torch.stack([c.expand(grid, grid), c[:, None].expand(grid, grid)])  # (x, y) of each cell
+    d = cells[None, None] - past.flip(1)[:, :LAST, :, None, None]  # [B, <= LAST, 2, grid, grid]
+    rel = torch.cat([d.norm(dim=2, keepdim=True), d], 2).flatten(1, 2)
+    rel = F.pad(rel, (0, 0, 0, 0, 0, 3 * LAST - rel.shape[1]))
+    seen = efference_copy_map(past.flip(-1).reshape(B * t, 2), grid, 2.0 / grid).reshape(B, t, grid, grid).sum(1, True)
+    return torch.cat([rel, seen, torch.full_like(seen, t / 10)], 1)
+
+
 def group_sizes(canvas_dim: int, groups: tuple[str, ...]) -> list[int]:
     """Channels per group. ``"<name>:<n>"`` is a group of n channels that the caller appends itself (the gaze task's
     fixation history)."""

@@ -197,6 +197,9 @@ class DistillRunTask:
         teacher_dim = (self.cfg.model.teacher_dim if from_ckpt
                        else self._teacher_embed_dim(device))
         bundle = create_model(backbone, teacher_dim, self.cfg)
+        if self.cfg.retina is not None:
+            from canvit.core.patcher.foveated import fix_backbone_retina
+            fix_backbone_retina(bundle.model, self.cfg.retina, "this model")
         self._model, self._device = bundle.model, device
         self._glimpse_size_px = bundle.glimpse_size_px
         self.cls_norm, self.scene_norm = bundle.model.standardizers(self.cfg.canvas_patch_grid_size)
@@ -657,7 +660,7 @@ class DistillRunTask:
                 tag = key_prefix.rstrip("/")
                 vprefix = f"val/{tag}" if tag else "val"
                 pca_name = f"pca_val_{tag}" if tag else "pca_val"
-                if n_retinas == 1:
+                if n_retinas == 1 or getattr(patcher, "fixed_retina", None) is not None:  # --cfg.retina
                     return run_validate(vprefix, pca_name, eval_policy)
                 # Multi-retina patcher: validate every retina on the same images, return
                 # each one's series under its name and the mean over retinas under the

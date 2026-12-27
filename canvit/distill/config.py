@@ -117,6 +117,10 @@ class Config:
     (RunSettings.seed_optimizer). The LR schedule is still this run's (use warmup_steps 0)."""
     seed_exp_avg_sq_scale: float = 1.0
     """Multiply the taken-over exp_avg_sq by this (RunSettings.seed_exp_avg_sq_scale)."""
+    retina: str | None = None
+    """A MULTI-RETINA backbone is trained and validated through this one retina only (by name, as
+    the patcher calls it; ``core.patcher.foveated.fix_backbone_retina``). None (default): every
+    sample draws a retina, validation runs every retina."""
     hf_seed_ckpt: str | None = None
     """Seed model weights from HF Hub repo (e.g. '<org>/canvitb16-add-vpe-...'). Downloads
     config.json + model.safetensors, overrides cfg.model with the checkpoint's config.

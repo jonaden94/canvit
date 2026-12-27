@@ -34,7 +34,7 @@ from canvit.core.policy import (
     candidate_viewpoints,
     fixation_candidates,
 )
-from canvit.core.policy.features import EFCOPY, TASK_MAP
+from canvit.core.policy.features import EFCOPY, HISTORY, TASK_MAP
 from canvit.harness.config import FoveatedScaleConfig, JointPolicyConfig
 from canvit.harness.policy.joint import BETA_FEATURES, JointPolicy, SaccadeCost, TwinCritic
 from canvit.harness.policy.rl import PG, SAC, VPG, Objective, QReg, resolve_reward
@@ -182,6 +182,8 @@ def build_policy(
     if n_tok:
         if rl.efference_copy:
             raise ValueError("efference_copy is not implemented for policy tokens")
+        if rl.history:
+            raise ValueError("history is not implemented for policy tokens")
         if task_map:
             raise ValueError("a task map input (task_map) is not implemented for policy tokens")
         if saccade_cost.active:
@@ -286,9 +288,12 @@ def build_policy(
     if task_map and isinstance(obj, SAC):
         raise ValueError("task_map with objective='sac': the critics read the state encoder's features, which do "
                          "not carry it")
-    # the task map and then the efference copy are the scorer's LAST groups; the state encoder never builds them (the
-    # selector appends them)
-    scorer_groups = (*feature_groups, *((TASK_MAP,) if task_map else ()), *((EFCOPY,) if rl.efference_copy else ()))
+    if rl.history and (rl.efference_copy or task_map or isinstance(obj, SAC)):
+        raise ValueError("history (the gaze head's input) goes alone: not with efference_copy, a task map or SAC")
+    # the task map and then the efference copy (or the history) are the scorer's LAST groups; the state encoder never
+    # builds them (the selector appends them)
+    scorer_groups = (*feature_groups, *((TASK_MAP,) if task_map else ()), *((EFCOPY,) if rl.efference_copy else ()),
+                     *((HISTORY,) if rl.history else ()))
     scorer = ViewpointScorer(
         canvas_dim=canvit.cfg.canvas_dim, width=rl.width, n_scale=n_scale, scales=scales,
         centers_per_axis=rl.centers_per_axis, block_layers=rl.block_layers, groups=scorer_groups,
@@ -323,6 +328,7 @@ def build_policy(
         prime_on_policy=rl.prime_on_policy if isinstance(obj, QReg) else 1.0,
         feats_detached=rl.feats_detached, select_bn_eval=rl.select_bn_eval, generator=generator,
         efference_copy=rl.efference_copy, task_map=task_map, task_map_residual=task_map_residual,
+        history=rl.history,
     )
 
     jp = JointPolicy(
