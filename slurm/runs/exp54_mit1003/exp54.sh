@@ -1,0 +1,75 @@
+#!/bin/bash
+# exp54: exp53's gaze model on MIT1003, for the comparison with DeepGaze III (DeepGaze's 10 folds) and with Valentin's model
+# (the ScanDiff split 702/150/151). One job = one run. Pool: datasets/human_scanpaths/gaze_pool_mit1003 (canvit/gaze/pool.py mit1003).
+#
+#   ARM=TS FOLD=0 SEED=1 TRAIN_COMMIT=<sha> bash slurm/runs/exp54_mit1003/exp54.sh   # lane: <1-4> <name>, <reason>
+#
+# FOLD: 0-9 (MIT1003_f<k>: test = DeepGaze block k, validation = block k-1) or scandiff (MIT1003_scandiff).
+# ARM: as exp53 (frozen backbone exp38 step-442368 unless said)
+#   E   the person's glimpses + history          EW  as E, weight decay 0.1 (default 0.01)
+#   TS  as E, backbone tuned (1e-5) from step 0  TSW as TS, weight decay 0.1
+#   G   DINOv3 features of the sharp picture + history (DeepGaze-like reference from our parts)
+#   R0 / R1  as E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy
+# Every scanpath is replayed in full (MAX_FIX=16 = MIT1003's longest), so every fixation DeepGaze scores is scored.
+# PART=<n>: this job trains at most n steps; AFTER=<jobid>: start when that job has ended (resume from the last checkpoint).
+set -euo pipefail
+
+ARM="${ARM:?ARM=E|EW|TS|TSW|G|R0|R1}"
+FOLD="${FOLD:?FOLD=0..9|scandiff}"
+SEED="${SEED:?SEED=1..3}"
+TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit commit>}"
+LR="${LR:-3e-3}"
+STEPS="${STEPS:-4000}"
+TIME="${TIME:-0-02:00:00}"
+case "$FOLD" in [0-9]) SET=MIT1003_f$FOLD ;; scandiff) SET=MIT1003_scandiff ;; *) echo "unknown FOLD $FOLD"; exit 1 ;; esac
+RUN_GROUP=jon_exp54_mit1003
+RUN_NAME="exp54-$ARM-$SET-lr$LR-s$SEED${TAG:+-$TAG}"
+NGPU=1
+TASK=gaze
+LOGS=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs
+EXP38=$LOGS/jon_exp38_multi_retina
+
+CFG_WANDB_PROJECT=$RUN_GROUP
+CFG_SEED=$SEED
+CFG_PEAK_LR=$LR
+CFG_MAX_STEPS=$STEPS
+CFG_POOL=/mnt/vast-nhr/projects/nib00021/jonathan/datasets/human_scanpaths/gaze_pool_mit1003
+CFG_SETS=$SET
+CFG_MAX_FIXATIONS="${MAX_FIX:-16}"
+CFG_VAL_EVERY="${VAL_EVERY:-250}"
+OPT_RESUME=True
+OPT_N_STEPS="${PART:-}"
+CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+case "$ARM" in
+  E)   ;;
+  EW)  CFG_WEIGHT_DECAY=0.1 ;;
+  TS)  CFG_BACKBONE_LR=1e-5 ;;
+  TSW) CFG_BACKBONE_LR=1e-5; CFG_WEIGHT_DECAY=0.1 ;;
+  G)   CFG_FEATURES=dinov3 ;;
+  R0|R1)
+      CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1/checkpoints/step-360448.pt
+      if [ "$ARM" = R1 ]; then
+        CFG_INIT_POLICY=$LOGS/jon_exp42_policy_seeds/exp42-p2l3-pg-e5.0-s$SEED-lr0.1x-from40960/checkpoints/step-57344.pt
+        # exp53's constants (R0's / R1's feature size at step 0 on AVS + Wilming training scanpaths), one per seed
+        case "$SEED" in 1) CFG_INIT_POLICY_SCALE=0.08995 ;; 2) CFG_INIT_POLICY_SCALE=0.14464 ;; 3) CFG_INIT_POLICY_SCALE=0.08986 ;;
+          *) echo "REFUSING: no scale measured for seed $SEED"; exit 1 ;; esac
+      fi ;;
+  *) echo "unknown ARM $ARM"; exit 1 ;;
+esac
+for f in "$CFG_MODEL_REPO" "${CFG_INIT_POLICY:-}" "$CFG_POOL/$SET/stimuli.hdf5"; do
+  [ -z "$f" ] || [ -f "$f" ] || { echo "REFUSING: $f missing"; exit 1; }
+done
+
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+mkdir -p "logs/$RUN_GROUP/$RUN_NAME/log"
+export TASK RUN_GROUP RUN_NAME NGPU EXTRA_ARGS TRAIN_COMMIT HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+for v in $(compgen -v); do [[ "$v" == CFG_* || "$v" == OPT_* ]] && export "$v"; done
+# the session shell's own SLURM_* variables must not reach the job
+for v in $(compgen -v SLURM_); do unset "$v"; done
+
+sbatch \
+    --gpus-per-node=A100:1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
+    --exclude="${EXCLUDE:-ggpu103,ggpu104,ggpu114,ggpu149,ggpu151,ggpu195,ggpu211}" \
+    --output="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" --error="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" \
+    --export=ALL slurm/harness_train.sbatch
