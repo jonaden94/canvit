@@ -82,6 +82,9 @@ class GazeConfig:
     log_every: int = 20
     save_scores: Path | None = None
     """``evaluate`` also writes every scored fixation to this ``.npz`` (``task.evaluate``)."""
+    save_maps: bool = False
+    """With ``save_scores``: also every scored fixation's predicted log probability of each of the G*G cells (``map``,
+    float16 [fixations, G*G]), e.g. to score in pixels afterwards."""
 
     # --- run
     device: str = "cuda"

@@ -376,10 +376,15 @@ def test_trains_end_to_end_and_restores(pool, tmp_path, finetune):
     assert any(not torch.equal(v, after[k]) for k, v in before.items()) is finetune
     task.build_model = build
     task.cfg.save_scores = tmp_path / "s.npz"
+    task.cfg.save_maps = True
     model, head = task.build_model(CPU)
     out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=CPU, step=0)
     z = np.load(tmp_path / "s.npz")
     d = task.sets
     assert len(z["logp"]) == sum(int((np.minimum(s.length[s.indices("val")], 5) - 1).sum()) for s in d)
+    m = z["map"].astype(np.float64)  # each fixation's map: a distribution over cells that holds its own logp
+    assert m.shape == (len(z["logp"]), 32 * 32)
+    np.testing.assert_allclose(np.exp(m).sum(1), 1.0, atol=1e-2)
+    assert (np.abs(m - z["logp"][:, None]) < 1e-2 * np.maximum(1, np.abs(z["logp"][:, None]))).any(1).all()
     assert out["ig"] == pytest.approx((out["ig_A"] + out["ig_B"]) / 2)
     json.dumps(task.model_config(model))

@@ -75,12 +75,17 @@ class BoundGazeTask:
             scores = model.head(self._feats.float(), self.fix[:, :t + 1], self.log_prior)
         return GlimpseOut(readout=(t, scores), state=state, vpe=None)
 
+    def log_map(self, readout) -> Tensor:
+        """[B, G*G] predicted log probability of each cell for fixation t + 1 (-inf: no picture pixel in the cell)."""
+        _, scores = readout
+        return torch.log_softmax(scores.float() + self.log_count, -1)
+
     def log_probs(self, readout) -> tuple[Tensor, Tensor, Tensor]:
         """Of fixation t + 1: log p(cell), log p(cell) of the centre bias, and which rows have such a fixation."""
-        t, scores = readout
+        t, _ = readout
         rows = self.batch["n_fix"] > t + 1
         cell = self.cell[:, t + 1].clamp(min=0)[:, None]
-        logp = torch.log_softmax(scores.float() + self.log_count, -1).gather(1, cell)[:, 0]
+        logp = self.log_map(readout).gather(1, cell)[:, 0]
         return logp, self.log_bias.gather(1, cell)[:, 0], rows
 
     def side_mass(self, readout) -> tuple[Tensor, Tensor]:
@@ -328,7 +333,8 @@ class GazeRunTask:
             bf16 = torch.cuda.get_device_capability(device) >= (8, 0)
             amp = torch.autocast("cuda", dtype=torch.bfloat16 if bf16 else torch.float16)
         keys = ("set", "picture", "subject", "scanpath", "t", "logp", "bias", "p_left", "p_right", "col_from", "col_to")
-        rows: dict[str, list[np.ndarray]] = {k: [] for k in keys}
+        maps = self.cfg.save_scores is not None and self.cfg.save_maps
+        rows: dict[str, list[np.ndarray]] = {k: [] for k in keys + (("map",) if maps else ())}
         for batch in val_loader:
             batch = self._to_device(batch, device)
             bound, readouts = replay(self, model, batch, amp)
@@ -344,6 +350,8 @@ class GazeRunTask:
                 rows["p_right"].append(right[ok].cpu().numpy())
                 for k, dt in (("col_from", 0), ("col_to", 1)):  # the person's cell columns of fixations t and t + 1
                     rows[k].append((batch["cell"][:, r[0] + dt].clamp(min=0) % GRID)[ok].cpu().numpy())
+                if maps:
+                    rows["map"].append(bound.log_map(r)[ok].half().cpu().numpy())
         model.head.train(was)
         r = {k: np.concatenate(v) for k, v in rows.items()}
         if self.cfg.save_scores is not None:
