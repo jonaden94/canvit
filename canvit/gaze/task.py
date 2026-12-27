@@ -204,6 +204,13 @@ class GazeRunTask:
                           collate_fn=collate, pin_memory=True)
 
     # --- model
+    def head_kw(self) -> dict:
+        c = self.cfg
+        kw = {"history": c.history, "width": c.width, "block_layers": c.block_layers, "levels": c.levels}
+        if c.history_last_only:  # only when set, so earlier checkpoints' head_kw stay as they were
+            kw["history_last_only"] = True
+        return kw
+
     def build_model(self, device, prior_model_config=None):
         c = self.cfg
         if prior_model_config:
@@ -213,7 +220,7 @@ class GazeRunTask:
         else:
             if c.model_repo is None:
                 raise ValueError("--cfg.model-repo is required: the pretrained foveated CanViT (.pt)")
-            head_kw = {"history": c.history, "width": c.width, "block_layers": c.block_layers, "levels": c.levels}
+            head_kw = self.head_kw()
             if c.features == "dinov3":
                 head_kw["feature_dim"] = self.teacher(device).embed_dim
             model = CanViTForGaze.from_pretrained_backbone(c.model_repo, head_kw=head_kw)

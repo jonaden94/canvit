@@ -51,6 +51,9 @@ class GazeConfig:
     someone looked on ANOTHER picture of the same set. ``start``: glimpse 0 only. ``none``: the blank canvas."""
     history: bool = True
     """Past-fixation input (``model.history_maps``): distance, dx, dy of the last 4, all past positions, the index."""
+    history_last_only: bool = False
+    """History maps from the last 4 fixations only (DeepGaze III's history). The canvas still holds every glimpse
+    unless ``features`` is ``dinov3``."""
 
     # --- the policy (exp42's scorer)
     width: int = 128

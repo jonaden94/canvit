@@ -46,9 +46,10 @@ def pool(tmp_path_factory):
 class _TinyTask(GazeRunTask):
     def build_model(self, device, prior_model_config=None):
         torch.manual_seed(0)
-        c = self.cfg
+        head_kw = prior_model_config["head_kw"] if prior_model_config else self.head_kw() | {"width": 16, "block_layers": 1,
+                                                                                              "levels": 2}
         model = CanViTForGaze(backbone_name="vits16", model_config=_FOVEATED, glimpse_grid_size=None,
-                              head_kw={"history": c.history, "width": 16, "block_layers": 1, "levels": 2}).to(device)
+                              head_kw=head_kw).to(device)
         for p in model.head.parameters():  # the scorer starts at zero output: give it something to say
             p.data = p.data + 0.05 * torch.randn_like(p)
         return model, model.head
@@ -357,6 +358,21 @@ def test_a_resumed_run_ends_as_the_uninterrupted_one(pool, tmp_path, cut, mirror
     assert oa["param_groups"] == ob["param_groups"]
     for i, st in oa["state"].items():
         assert all(torch.equal(torch.as_tensor(v), torch.as_tensor(ob["state"][i][k])) for k, v in st.items())
+
+
+def test_history_last_only_keeps_the_last_four_and_survives_a_restore(pool):
+    past = torch.rand(2, 7, 2) * 2 - 1
+    cut, full = history_maps(past, last_only=True), history_maps(past)
+    assert torch.equal(cut, history_maps(past[:, -4:]))
+    assert torch.equal(cut[:, :12], full[:, :12])  # distance / dx / dy of the last 4 as before
+    assert not torch.allclose(cut[:, 12], full[:, 12]) and torch.allclose(cut[0, 13], torch.tensor(0.4))
+    assert torch.equal(history_maps(past[:, :4], last_only=True), history_maps(past[:, :4]))  # nothing to cut
+    task = _task(pool, history_last_only=True)
+    model, _ = task.build_model(CPU)
+    assert model.head.history_last_only
+    again, _ = task.build_model(CPU, prior_model_config=task.model_config(model))
+    assert again.head.history_last_only
+    assert "history_last_only" not in task.model_config(_task(pool).build_model(CPU)[0])["head_kw"]
 
 
 @pytest.mark.parametrize("finetune", [False, True])

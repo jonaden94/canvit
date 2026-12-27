@@ -28,9 +28,10 @@ class GazeHead(nn.Module):
 
     score_scale: Tensor
 
-    def __init__(self, *, feature_dim: int, history: bool, width: int, block_layers: int, levels: int):
+    def __init__(self, *, feature_dim: int, history: bool, width: int, block_layers: int, levels: int,
+                 history_last_only: bool = False):
         super().__init__()
-        self.history = history
+        self.history, self.history_last_only = history, history_last_only
         self.scorer = ViewpointScorer(
             canvas_dim=feature_dim, width=width, n_scale=1, scales=(1.0,), centers_per_axis=POLICY_GRID,
             block_layers=block_layers, levels=levels, action_space="fixation", input_norm="none",
@@ -40,7 +41,7 @@ class GazeHead(nn.Module):
 
     def forward(self, feats: Tensor, past: Tensor, log_prior: Tensor) -> Tensor:
         """``feats`` [B, C, G, G], ``past`` [B, t, 2] fixations so far, ``log_prior`` [B, G*G] (finite)."""
-        x = torch.cat([feats, history_maps(past)], 1) if self.history else feats
+        x = torch.cat([feats, history_maps(past, last_only=self.history_last_only)], 1) if self.history else feats
         return self.score_scale * self.scorer(x).flatten(1) + self.prior_weight * log_prior
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
