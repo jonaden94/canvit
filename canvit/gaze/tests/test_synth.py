@@ -7,7 +7,7 @@ from PIL import Image
 
 from canvit.gaze.data import GazeSet
 from canvit.gaze.pool import _write
-from canvit.gaze.synth import list_pictures, order_in_split, saccade_stats, shuffle, shuffled, val_pictures
+from canvit.gaze.synth import drop, list_pictures, order_in_split, saccade_stats, shuffle, shuffled, val_pictures
 
 
 @pytest.fixture()
@@ -103,3 +103,18 @@ def test_saccade_stats_by_hand():
     assert st["distance_from_centre"] == round((0.25 + 0 + 0.25 + 0 + 0.25) / 5, 3)
     assert st["revisit_5_15_percent"] == 100.0  # fixation 5 (index 5) is in a visited cell
     assert st["ends_in_cycle_percent"] == 100.0
+
+
+def test_drop_removes_every_path_of_a_listed_picture_and_nothing_else(synth_pool):
+    tmp, files, hw, n, xs, ys, split = synth_pool
+    (tmp / "names.txt").write_text("pics/3.png\n")
+    drop(str(tmp / "pool"), "SYN", str(tmp / "out"), "SYN", str(tmp / "names.txt"))
+    s = GazeSet(tmp / "out", "SYN")
+    keep = n != 3
+    assert (s.picture == n[keep]).all() and (s.split == split[n][keep]).all()
+    assert len(s.stimuli) == 6  # stimuli unchanged, so picture indices still match
+    for k, i in enumerate(np.flatnonzero(keep)):
+        np.testing.assert_allclose(s.xy(k, 5), np.stack([xs[i], ys[i]], -1))
+    (tmp / "bad.txt").write_text("pics/9.png\n")
+    with pytest.raises(SystemExit):
+        drop(str(tmp / "pool"), "SYN", str(tmp / "out2"), "SYN", str(tmp / "bad.txt"))
