@@ -7,6 +7,7 @@
 #
 # Recipe = exp54 arm TSW: backbone exp38 step-442368 tuned at 1e-5, weight decay 0.1, policy lr 3e-3, 16 fixations.
 # best.pt = best IG on the set's val pictures (synthetic; no human data chooses anything here).
+# GPU=H100 PARTITION=grete-h100:shared TAG=h100: run on an H100 (as exp54; default A100 on grete:shared).
 # PART=<n>: this job trains at most n steps; AFTER=<jobid>: start when that job has ended (resume from the last checkpoint).
 set -euo pipefail
 
@@ -49,7 +50,7 @@ for v in $(compgen -v); do [[ "$v" == CFG_* || "$v" == OPT_* ]] && export "$v"; 
 for v in $(compgen -v SLURM_); do unset "$v"; done
 
 sbatch \
-    --gpus-per-node=A100:1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
+    --partition="${PARTITION:-grete:shared}" --gpus-per-node="${GPU:-A100}":1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
     --exclude="${EXCLUDE:-ggpu103,ggpu104,ggpu114,ggpu149,ggpu151,ggpu195,ggpu211}" \
     --output="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" --error="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" \
     --export=ALL slurm/harness_train.sbatch
