@@ -408,6 +408,10 @@ class SearchConfig:
     AdamW, policy (incl. reward normalisers and entropy coefficient), step count; the LRs are
     this config's (e.g. an LR decay of a finished run). Only used while this run has no
     checkpoint of its own."""
+    seed_ckpt: Path | None = None
+    """Start from the WEIGHTS of another search run's checkpoint (RunSettings.seed_ckpt): model and policy (incl.
+    its reward normalisers and entropy coefficient), fresh AdamW, step 0. Unlike ``resume_from`` the optimizer groups
+    may differ, e.g. a run that trains only the policy of an earlier joint run (``--spec.train-head False``)."""
     tracker: Literal["comet", "wandb", "none"] = "wandb"
     wandb_project: str | None = field(default_factory=_default_wandb_project)
     wandb_entity: str | None = field(default_factory=_default_wandb_entity)

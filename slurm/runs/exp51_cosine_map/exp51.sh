@@ -83,8 +83,18 @@ case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 # exp52a-<twin arm> (row 28, Jonathan 2026-12-11 ~19:2x via canvit_manager): the twin arm's recipe 1:1 on basic-v6
 # (release_dir is the only config change; the hard share comes from basic-v6's meta.json). Twins (Jonathan's set, run 7's
 # exp52c variants): exp52c-top-cos (A0), exp52c-top-cos-presrew (A1), exp52c-presrew (R). Run name exp52a-<twin>-v6-sSEED.
+# <arm>-ef (row 49, c3, Jonathan 2026-12-27 via canvit_manager: early freeze): the arm's recipe, started from the
+# weights + policy of FREEZE_FROM (an earlier run's checkpoint, e.g. its select.pt at step 8000; --cfg.seed-ckpt, fresh
+# AdamW, step 0) with backbone, heads, prompt encoder and scene head frozen: only the policy trains. Keeps every
+# validated step-*.pt. Run name <arm's name>-ef<FREEZE_TAG>. Record canvit_claude/canvit/search/early_freeze/README.md.
+EF=""
+case $ARM in *-ef) EF=1; ARM=${ARM%-ef}; RUN_NAME=exp51-$ARM-v5-s$SEED
+  FREEZE_FROM="${FREEZE_FROM:?FREEZE_FROM=<checkpoint to start from>}"; FREEZE_TAG="${FREEZE_TAG:?FREEZE_TAG=<name, e.g. 8k>}"
+  [ -f "$FREEZE_FROM" ] || { echo "REFUSING: $FREEZE_FROM missing"; exit 1; } ;; esac
+case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 V6=""
 case $ARM in exp52a-*) V6=1; RUN_NAME=$ARM-v6-s$SEED; ARM=${ARM#exp52a-} ;; esac
+[ -n "$EF" ] && RUN_NAME=$RUN_NAME-ef$FREEZE_TAG
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -158,6 +168,8 @@ HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-
 # train (keys cs18sel/; checkpoint + presence threshold are chosen there, valid / extended are scored on final checkpoints
 # only). Unset: split1 valid as before (keys cs18/), args unchanged.
 [ -n "${CS18_VAL_PART:-}" ] && ARM_ARGS="$ARM_ARGS --cfg.cs18-val-part $CS18_VAL_PART"
+# -ef: frozen as the policy-only arm (cosmap-policyonly-centred), from FREEZE_FROM's weights; tyro takes the last flag
+[ -n "$EF" ] && ARM_ARGS="$ARM_ARGS --spec.train-backbone False --spec.task-grad-to-backbone False --spec.train-head False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --cfg.seed-ckpt $FREEZE_FROM --opts.keep-ckpts 0"
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"
@@ -165,7 +177,8 @@ cd /mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit
 mkdir -p "logs/$RUN_GROUP/$RUN_NAME/log"
 export TASK RUN_GROUP RUN_NAME NGPU EXTRA_ARGS TRAIN_COMMIT HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 sbatch \
-    --gpus-per-node=A100:$NGPU \
+    ${PARTITION:+--partition=$PARTITION} \
+    --gpus-per-node=${GPU:-A100}:$NGPU \
     --ntasks-per-node=$NGPU \
     ${QOS:+--qos=$QOS} \
     ${EXCLUDE:+--exclude=$EXCLUDE} \
