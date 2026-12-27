@@ -12,6 +12,8 @@
 #   R0 / R1  as E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy
 # Every scanpath is replayed in full (MAX_FIX=16 = MIT1003's longest), so every fixation DeepGaze scores is scored.
 # PART=<n>: this job trains at most n steps; AFTER=<jobid>: start when that job has ended (resume from the last checkpoint).
+# INIT_GAZE=<gaze .pt> INIT_TAG=<name>: start backbone + whole gaze head from that gaze checkpoint (--cfg.seed-ckpt, fresh
+# optimizer), e.g. a pretraining on synthetic scanpaths (exp55); the run name gets -init<INIT_TAG>.
 set -euo pipefail
 
 ARM="${ARM:?ARM=E|EW|TS|TSW|G|R0|R1}"
@@ -22,8 +24,10 @@ LR="${LR:-3e-3}"
 STEPS="${STEPS:-4000}"
 TIME="${TIME:-0-02:00:00}"
 case "$FOLD" in [0-9]) SET=MIT1003_f$FOLD ;; scandiff) SET=MIT1003_scandiff ;; *) echo "unknown FOLD $FOLD"; exit 1 ;; esac
+INIT_GAZE="${INIT_GAZE:-}"
+if [ -n "$INIT_GAZE" ] && [ -z "${INIT_TAG:-}" ]; then echo "REFUSING: INIT_GAZE needs INIT_TAG (run name)"; exit 1; fi
 RUN_GROUP=jon_exp54_mit1003
-RUN_NAME="exp54-$ARM-$SET-lr$LR-s$SEED${TAG:+-$TAG}"
+RUN_NAME="exp54-$ARM-$SET-lr$LR-s$SEED${INIT_TAG:+-init$INIT_TAG}${TAG:+-$TAG}"
 NGPU=1
 TASK=gaze
 LOGS=/mnt/vast-nhr/projects/nib00021/jonathan/repos/canvit/logs
@@ -40,6 +44,7 @@ CFG_VAL_EVERY="${VAL_EVERY:-250}"
 OPT_RESUME=True
 OPT_N_STEPS="${PART:-}"
 CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1-decay0.1x-from360k/checkpoints/step-442368.pt
+CFG_SEED_CKPT=$INIT_GAZE
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 case "$ARM" in
   E)   ;;
@@ -57,7 +62,7 @@ case "$ARM" in
       fi ;;
   *) echo "unknown ARM $ARM"; exit 1 ;;
 esac
-for f in "$CFG_MODEL_REPO" "${CFG_INIT_POLICY:-}" "$CFG_POOL/$SET/stimuli.hdf5"; do
+for f in "$CFG_MODEL_REPO" "${CFG_INIT_POLICY:-}" "$CFG_SEED_CKPT" "$CFG_POOL/$SET/stimuli.hdf5"; do
   [ -z "$f" ] || [ -f "$f" ] || { echo "REFUSING: $f missing"; exit 1; }
 done
 

@@ -388,3 +388,32 @@ def test_trains_end_to_end_and_restores(pool, tmp_path, finetune):
     assert (np.abs(m - z["logp"][:, None]) < 1e-2 * np.maximum(1, np.abs(z["logp"][:, None]))).any(1).all()
     assert out["ig"] == pytest.approx((out["ig_A"] + out["ig_B"]) / 2)
     json.dumps(task.model_config(model))
+
+
+def test_a_seeded_run_starts_from_every_weight_of_another_gaze_run(pool, tmp_path):
+    """Pretrain on set A (backbone tuned), then a run on set B with --cfg.seed-ckpt (exp54 INIT_GAZE): backbone and the
+    whole head, incl. the centre bias's weight, are as saved when the first training batch arrives; the centre-bias MAP
+    is B's own."""
+    pre = _task(pool, sets=("A",), backbone_lr=1e-5, max_steps=2)
+    run(task=pre, spec=pre.default_spec(),
+        settings=RunSettings(n_steps=2, max_steps=2, eval_every=2, ckpt_at_eval=True, keep_ckpts=1, log_every=1,
+                             grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none", ckpt_dir=tmp_path / "pre"))
+    saved = torch.load(tmp_path / "pre" / "step-2.pt", weights_only=False)["model_state"]
+    fresh = _task(pool, sets=("B",))
+    assert any(not torch.equal(v, saved[k]) for k, v in fresh.build_model(CPU)[0].state_dict().items())
+    task = _task(pool, sets=("B",), max_steps=2, seed_ckpt=tmp_path / "pre" / "step-2.pt")
+    built, first = {}, {}
+    build, images = task.build_model, task.batch_images
+    task.build_model = lambda *a, **kw: built.setdefault("m", build(*a, **kw))
+
+    def batch_images(batch, device):
+        first.setdefault("state", {k: v.clone() for k, v in built["m"][0].state_dict().items()})
+        return images(batch, device)
+    task.batch_images = batch_images
+    run(task=task, spec=task.default_spec(),
+        settings=RunSettings(n_steps=2, max_steps=2, eval_every=2, log_every=1, grad_clip=1.0, amp=False, seed=0,
+                             device="cpu", tracker="none", seed_ckpt=task.cfg.seed_ckpt, ckpt_dir=tmp_path / "ft"))
+    assert first["state"].keys() == saved.keys()
+    for k, v in first["state"].items():
+        assert torch.equal(v, saved[k]), k
+    assert [s.name for s in task.sets] == ["B"]
