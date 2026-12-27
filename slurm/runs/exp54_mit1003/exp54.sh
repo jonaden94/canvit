@@ -11,6 +11,7 @@
 #   G   DINOv3 features of the sharp picture + history (DeepGaze-like reference from our parts)
 #   R0 / R1  as E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy
 # Every scanpath is replayed in full (MAX_FIX=16 = MIT1003's longest), so every fixation DeepGaze scores is scored.
+# GPU=H100 PARTITION=grete-h100:shared: run on an H100 (bf16 as on the A100; default A100 on grete:shared).
 # PART=<n>: this job trains at most n steps; AFTER=<jobid>: start when that job has ended (resume from the last checkpoint).
 # INIT_GAZE=<gaze .pt> INIT_TAG=<name>: start backbone + whole gaze head from that gaze checkpoint (--cfg.seed-ckpt, fresh
 # optimizer), e.g. a pretraining on synthetic scanpaths (exp55); the run name gets -init<INIT_TAG>.
@@ -74,7 +75,7 @@ for v in $(compgen -v); do [[ "$v" == CFG_* || "$v" == OPT_* ]] && export "$v"; 
 for v in $(compgen -v SLURM_); do unset "$v"; done
 
 sbatch \
-    --gpus-per-node=A100:1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
+    --partition="${PARTITION:-grete:shared}" --gpus-per-node="${GPU:-A100}":1 --ntasks-per-node=1 --mem="${MEM:-64G}" --time="$TIME" ${QOS:+--qos=$QOS} ${AFTER:+--dependency=afterany:$AFTER} \
     --exclude="${EXCLUDE:-ggpu103,ggpu104,ggpu114,ggpu149,ggpu151,ggpu195,ggpu211}" \
     --output="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" --error="logs/$RUN_GROUP/$RUN_NAME/log/job-%j.log" \
     --export=ALL slurm/harness_train.sbatch
