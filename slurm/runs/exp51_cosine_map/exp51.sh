@@ -89,6 +89,7 @@ case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 # validated step-*.pt. Run name <arm's name>-ef<FREEZE_TAG>. Record canvit_claude/canvit/search/early_freeze/README.md.
 EF=""
 case $ARM in *-ef) EF=1; ARM=${ARM%-ef}; RUN_NAME=exp51-$ARM-v5-s$SEED
+  case $ARM in exp52a|exp52a-*) ;; *) echo "REFUSING: -ef only for the exp52a (basic-v6) arms, run names of others not derived"; exit 1 ;; esac
   FREEZE_FROM="${FREEZE_FROM:?FREEZE_FROM=<checkpoint to start from>}"; FREEZE_TAG="${FREEZE_TAG:?FREEZE_TAG=<name, e.g. 8k>}"
   [ -f "$FREEZE_FROM" ] || { echo "REFUSING: $FREEZE_FROM missing"; exit 1; } ;; esac
 case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
