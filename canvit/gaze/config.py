@@ -20,7 +20,8 @@ class GazeConfig:
     model_repo: str | None = None
     """The pretrained foveated CanViT (a training ``.pt``). Required for a fresh run."""
     retina: str | None = "cmf0.75_res65_cps6"
-    """The one retina of a multi-retina backbone that is used."""
+    """The one retina of a multi-retina backbone that is used, or ``mixed``: one drawn per scanpath in training (as in
+    the backbone's pretraining), each retina scored on its own in ``evaluate`` (``task.use_retina``)."""
     foveated_scale: FoveatedScaleConfig = field(
         default_factory=lambda: FoveatedScaleConfig(mode="fixed", fixed_scale=2.0))
     """Must match the backbone's pretraining view scale."""

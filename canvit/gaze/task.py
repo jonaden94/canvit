@@ -110,6 +110,24 @@ class BoundGazeTask:
         raise NotImplementedError("gaze trains no RL policy")
 
 
+def use_retina(model: Any, retina: str | None, source: Any) -> None:
+    """``--cfg.retina``: one named retina of a multi-retina backbone (``fix_backbone_retina``), or ``mixed``: none is
+    fixed, so training draws one per scanpath and holds it for all its glimpses (the rollout engine, as in exp38's
+    pretraining) and ``evaluate`` scores every retina on its own."""
+    if retina != "mixed":
+        fix_backbone_retina(model, retina, source)
+        return
+    if getattr(model.canvit.patcher, "n_retinas", 1) < 2:
+        raise ValueError(f"--cfg.retina mixed needs a multi-retina backbone; {source} has one retina.")
+    log.info("multi-retina backbone: no fixed retina (one drawn per scanpath in training; each scored in evaluate)")
+
+
+def mixed_retinas(model: Any) -> bool:
+    """A multi-retina backbone used with ``--cfg.retina mixed`` (no retina fixed)."""
+    patcher = getattr(model, "module", model).canvit.patcher
+    return getattr(patcher, "n_retinas", 1) > 1 and patcher.fixed_retina is None
+
+
 @torch.no_grad()
 def replay(task: GazeRunTask, model: CanViTForGaze, batch: dict[str, Tensor], amp: Any) -> tuple[BoundGazeTask, list]:
     """The training rollout without gradients: ``(bound task, [readout of glimpse 0, 1, ...])``."""
@@ -239,7 +257,7 @@ class GazeRunTask:
                 log.info("policy started from %s%s", c.init_policy, " (every scorer weight)" if c.init_policy_full else "")
         if not consumes_full_image(model):
             raise ValueError("the gaze task needs a foveated backbone (it fixates; it does not zoom)")
-        fix_backbone_retina(model, c.retina, c.model_repo)
+        use_retina(model, c.retina, c.model_repo)
         model.to(device)
         return model, model.head
 
@@ -334,6 +352,27 @@ class GazeRunTask:
     # --- evaluation
     @torch.no_grad()
     def evaluate(self, *, model, head, val_loader, device, step, tracker=None, run_dir=None, joint=None) -> dict:
+        """As ``_evaluate_one``. With ``--cfg.retina mixed``: every retina scored on its own; ``ig_<retina>`` and the
+        other keys per retina (``<key>_<retina>``), ``ig`` = the mean over retinas (it chooses the best checkpoint).
+        To save scores, evaluate one retina (``--cfg.retina <name>``)."""
+        if not mixed_retinas(model):
+            return self._evaluate_one(model=model, head=head, val_loader=val_loader, device=device, step=step)
+        if self.cfg.save_scores is not None:
+            raise ValueError("--cfg.retina mixed scores every retina; to save scores choose one with --cfg.retina")
+        patcher = getattr(model, "module", model).canvit.patcher
+        out: dict[str, float] = {}
+        try:
+            for i, name in enumerate(patcher.retina_names):
+                patcher.set_retinas(i)
+                one = self._evaluate_one(model=model, head=head, val_loader=val_loader, device=device, step=step)
+                out |= {f"{k}_{name}": v for k, v in one.items()}
+        finally:
+            patcher.set_retinas(None)
+        out["ig"] = float(np.mean([out[f"ig_{name}"] for name in patcher.retina_names]))
+        out["prior_weight"] = float(getattr(model, "module", model).head.prior_weight)
+        return out
+
+    def _evaluate_one(self, *, model, head, val_loader, device, step) -> dict:
         """Information gain over the centre bias (bits per fixation, on the scene grid): per set ``ig_<set>`` (mean over
         pictures) and per fixation index; ``ig`` = the mean of the sets. ``cfg.save_scores``: every scored fixation
         (set, picture, subject, scanpath, t, log p and the centre bias's log p of its cell, nats)."""

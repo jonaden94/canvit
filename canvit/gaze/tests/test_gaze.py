@@ -1,6 +1,7 @@
 """The gaze task on a synthetic scanpath pool with a tiny random foveated backbone (CPU)."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from canvit.core.policy.net import ViewpointScorer
 from canvit.gaze.config import GazeConfig
 from canvit.gaze.model import HISTORY_CHANNELS, CanViTForGaze, GazeHead, history_maps
 from canvit.gaze.pool import assign_splits, deepgaze_blocks, fold_split
-from canvit.gaze.task import GazeRunTask, replay
+from canvit.gaze.task import GazeRunTask, mixed_retinas, replay, use_retina
 from canvit.harness.run import RunSettings, run
 from canvit.search.tests.test_search_task import _FOVEATED
 
@@ -433,3 +434,52 @@ def test_a_seeded_run_starts_from_every_weight_of_another_gaze_run(pool, tmp_pat
     for k, v in first["state"].items():
         assert torch.equal(v, saved[k]), k
     assert [s.name for s in task.sets] == ["B"]
+
+
+_MULTI = {"patcher_name": "foveated", "foveated_patcher": {  # as harness/tests/test_downstream_retina.py
+    "fov": 50, "resolution": 64, "cmf_a": 0.5, "cart_patch_size": 5, "arch_flag": "doubleres", "rf_interp": "bilinear",
+    "conditioning": {"mode": "film", "film": {"fourier": {"num_features": 256, "sigma": 4}}},
+    "retinas": [[0.75, 32, 3, False], [2.2, 32, 3, False]]}}
+
+
+class _MultiTask(_TinyTask):
+    """A tiny 2-retina backbone, used through cfg.retina as in GazeRunTask.build_model."""
+
+    def build_model(self, device, prior_model_config=None):
+        torch.manual_seed(0)
+        c = self.cfg
+        model = CanViTForGaze(backbone_name="vits16", model_config=_MULTI, glimpse_grid_size=None,
+                              head_kw={"history": c.history, "width": 16, "block_layers": 1, "levels": 2}).to(device)
+        for p in model.head.parameters():
+            p.data = p.data + 0.05 * torch.randn_like(p)
+        use_retina(model, c.retina, "tiny")
+        return model, model.head
+
+
+def test_mixed_retinas_train_with_drawn_retinas_and_score_each_as_if_fixed(pool):
+    """--cfg.retina mixed: nothing fixed, training runs (the engine draws a retina per scanpath), and evaluate gives
+    each retina the score of a model fixed to it; ig = their mean."""
+    task = _MultiTask(_task(pool, retina="mixed").cfg)
+    model, head = task.build_model(CPU)
+    patcher = model.canvit.patcher
+    assert patcher.fixed_retina is None and mixed_retinas(model)
+    last = run(task=task, spec=task.default_spec(), settings=RunSettings(
+        n_steps=2, eval_every=2, log_every=1, grad_clip=1.0, amp=False, seed=0, device="cpu", tracker="none"))
+    assert np.isfinite(last["total_loss"])
+    out = task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=CPU, step=0)
+    names = patcher.retina_names
+    assert out["ig"] == pytest.approx(np.mean([out[f"ig_{n}"] for n in names]))
+    for n in names:
+        fixed = _MultiTask(_task(pool, retina=n).cfg)
+        m, h = fixed.build_model(CPU)
+        one = fixed.evaluate(model=m, head=h, val_loader=fixed.build_val_loader(), device=CPU, step=0)
+        assert one["ig"] == out[f"ig_{n}"] and one["ig_A"] == out[f"ig_A_{n}"]
+    assert out[f"ig_{names[0]}"] != out[f"ig_{names[1]}"]
+    task.cfg.save_scores = Path("unused.npz")
+    with pytest.raises(ValueError, match="choose one with --cfg.retina"):
+        task.evaluate(model=model, head=head, val_loader=task.build_val_loader(), device=CPU, step=0)
+
+
+def test_mixed_needs_a_multi_retina_backbone(pool):
+    with pytest.raises(ValueError, match="mixed needs a multi-retina backbone"):
+        use_retina(_TinyTask(_task(pool).cfg).build_model(CPU)[0], "mixed", "tiny")
