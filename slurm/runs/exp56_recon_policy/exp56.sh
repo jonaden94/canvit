@@ -30,7 +30,7 @@ CFG_SEED=$SEED
 CFG_PEAK_LR=$LR               # no trainable task group; kept equal to the policy LR (as exp42)
 CFG_WARMUP_STEPS=0
 CFG_BATCH_SIZE_PER_GPU=64
-CFG_STEPS_PER_JOB=4096
+CFG_STEPS_PER_JOB=4096        # ONE_JOB=1: one job of 20480 steps instead (the 2-job cap of grete:interactive)
 CFG_VAL_EVERY=2048
 CFG_LOG_EVERY=128
 CFG_NUM_WORKERS="${WORKERS:-8}"
@@ -38,6 +38,7 @@ CFG_SEED_CKPT=$SEED_CKPT
 CFG_RETINA=cmf0.75_res65_cps6
 OPT_CKPT_EVERY=2048
 ARRAY="${ARRAY:-0-4%1}"
+if [ -n "${ONE_JOB:-}" ]; then CFG_STEPS_PER_JOB=20480; ARRAY=""; fi
 if [ -n "${SMOKE:-}" ]; then
   CFG_STEPS_PER_JOB=$SMOKE; CFG_VAL_EVERY=$SMOKE; OPT_CKPT_EVERY=0; ARRAY=""
   RUN_NAME="$RUN_NAME-smoke$SMOKE"
