@@ -92,10 +92,19 @@ case $ARM in *-ef) EF=1; ARM=${ARM%-ef}; RUN_NAME=exp51-$ARM-v5-s$SEED
   case $ARM in exp52a|exp52a-*) ;; *) echo "REFUSING: -ef only for the exp52a (basic-v6) arms, run names of others not derived"; exit 1 ;; esac
   FREEZE_FROM="${FREEZE_FROM:?FREEZE_FROM=<checkpoint to start from>}"; FREEZE_TAG="${FREEZE_TAG:?FREEZE_TAG=<name, e.g. 8k>}"
   [ -f "$FREEZE_FROM" ] || { echo "REFUSING: $FREEZE_FROM missing"; exit 1; } ;; esac
+# <arm>-hist (row 50, c3, Jonathan 2026-12-29 via canvit_manager): the arm's recipe + past-fixation maps as an extra policy
+# input (--rl.history); with INIT_GAZE=<gaze best.pt> the policy starts from that MIT1003 gaze head (--cfg.init-policy-gaze,
+# cue inputs zero / identity, so step 0 = the human model). Run name <arm's name>-hist[-gazeinit]. Record
+# canvit_claude/canvit/search/human_pretrained_policy/plan.md.
+HIST=""
+case $ARM in *-hist) HIST=1; ARM=${ARM%-hist}
+  case $ARM in exp52a|exp52a-*) ;; *) echo "REFUSING: -hist only for the exp52a (basic-v6) arms"; exit 1 ;; esac
+  [ -z "${INIT_GAZE:-}" ] || [ -f "$INIT_GAZE" ] || { echo "REFUSING: $INIT_GAZE missing"; exit 1; } ;; esac
 case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 V6=""
 case $ARM in exp52a-*) V6=1; RUN_NAME=$ARM-v6-s$SEED; ARM=${ARM#exp52a-} ;; esac
 [ -n "$EF" ] && RUN_NAME=$RUN_NAME-ef$FREEZE_TAG
+[ -n "$HIST" ] && RUN_NAME=$RUN_NAME-hist${INIT_GAZE:+-gazeinit}
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -171,6 +180,7 @@ HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-
 [ -n "${CS18_VAL_PART:-}" ] && ARM_ARGS="$ARM_ARGS --cfg.cs18-val-part $CS18_VAL_PART"
 # -ef: frozen as the policy-only arm (cosmap-policyonly-centred), from FREEZE_FROM's weights; tyro takes the last flag
 [ -n "$EF" ] && ARM_ARGS="$ARM_ARGS --spec.train-backbone False --spec.task-grad-to-backbone False --spec.train-head False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --cfg.seed-ckpt $FREEZE_FROM --opts.keep-ckpts 0"
+[ -n "$HIST" ] && ARM_ARGS="$ARM_ARGS --rl.history${INIT_GAZE:+ --cfg.init-policy-gaze $INIT_GAZE} --opts.keep-ckpts 0"
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"
