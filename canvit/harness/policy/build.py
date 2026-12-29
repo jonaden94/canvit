@@ -288,8 +288,8 @@ def build_policy(
     if task_map and isinstance(obj, SAC):
         raise ValueError("task_map with objective='sac': the critics read the state encoder's features, which do "
                          "not carry it")
-    if rl.history and (rl.efference_copy or task_map or isinstance(obj, SAC)):
-        raise ValueError("history (the gaze head's input) goes alone: not with efference_copy, a task map or SAC")
+    if rl.history and (rl.efference_copy or isinstance(obj, SAC)):
+        raise ValueError("history (the gaze head's input) goes without efference_copy and SAC")
     # the task map and then the efference copy (or the history) are the scorer's LAST groups; the state encoder never
     # builds them (the selector appends them)
     scorer_groups = (*feature_groups, *((TASK_MAP,) if task_map else ()), *((EFCOPY,) if rl.efference_copy else ()),

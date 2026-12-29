@@ -32,6 +32,9 @@ class GazeConfig:
     """The pool folder (``canvit.gaze.pool``): one pysaliency folder per set, with split / picture attributes."""
     sets: tuple[str, ...] = ("AVS", "WILMING")
     """Trained on and validated on (each set on its own). Any folder of ``pool``."""
+    train_splits: tuple[Literal["train", "val", "test"], ...] = ("train",)
+    """Trained on the scanpaths of these splits (e.g. ``train test``: every picture but the validation block's, for a
+    final model). The centre bias stays the training split's."""
     train_fraction: float = 1.0
     """Train on this share of the training PICTURES (fixed, nested subsets; the same share of every stratum)."""
     eval_split: Literal["train", "val", "test"] = "val"
@@ -60,6 +63,11 @@ class GazeConfig:
     width: int = 128
     block_layers: int = 3
     levels: int = 3
+    film_cond_dim: int | None = None
+    """The scorer also gets a search policy's FiLM layers (this cue width; run 7: 64), fed a zero cue: a head to start a
+    search policy from (``search`` ``--cfg.init-policy-gaze``). None: no FiLM."""
+    centre_bias_term: bool = True
+    """Add ``w * log centre bias`` to the scores (w learned, 1 at the start). False: no such term (w fixed at 0)."""
     init_policy: Path | None = None
     """Start the scorer's INNER layers from the policy in this checkpoint (its ``policy_state``). The output layer, the
     history input and the centre bias's weight start as in a fresh head of the same seed."""

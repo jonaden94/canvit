@@ -10,6 +10,10 @@
 #   TS  as E, backbone tuned (1e-5) from step 0  TSW as TS, weight decay 0.1
 #   G   DINOv3 features of the sharp picture + history (DeepGaze-like reference from our parts)
 #   R0 / R1  as E on backbone step-360448 with a fresh policy / with the inner layers of exp42's reconstruction policy
+#   P64 / P64N  as E with a head in run 7's search-policy shape (width 64, 3 blocks, 3 levels, FiLM of width 64 fed a zero
+#            cue), with / without the centre-bias term: a head to start a search policy from (row 50,
+#            canvit_claude/canvit/search/human_pretrained_policy/plan.md). The final head: FOLD=scandiff TAG=trtest
+#            EXTRA_ARGS="--cfg.train-splits train test" (every picture but ScanDiff's 150 validation ones).
 # Every scanpath is replayed in full (MAX_FIX=16 = MIT1003's longest), so every fixation DeepGaze scores is scored.
 # GPU=H100 PARTITION=grete-h100:shared: run on an H100 (bf16 as on the A100; default A100 on grete:shared).
 # PART=<n>: this job trains at most n steps; AFTER=<jobid>: start when that job has ended (resume from the last checkpoint).
@@ -58,6 +62,9 @@ case "$ARM" in
   TS)  CFG_BACKBONE_LR=1e-5 ;;
   TSW) CFG_BACKBONE_LR=1e-5; CFG_WEIGHT_DECAY=0.1 ;;
   G)   CFG_FEATURES=dinov3 ;;
+  P64|P64N)
+      CFG_WIDTH=64; CFG_BLOCK_LAYERS=3; CFG_LEVELS=3; CFG_FILM_COND_DIM=64
+      [ "$ARM" = P64N ] && EXTRA_ARGS="$EXTRA_ARGS --cfg.no-centre-bias-term" ;;
   R0|R1)
       CFG_MODEL_REPO=$EXP38/exp38-multi-retina-4gpu-lr2x-s1/checkpoints/step-360448.pt
       if [ "$ARM" = R1 ]; then

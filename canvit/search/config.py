@@ -412,6 +412,11 @@ class SearchConfig:
     """Start from the WEIGHTS of another search run's checkpoint (RunSettings.seed_ckpt): model and policy (incl.
     its reward normalisers and entropy coefficient), fresh AdamW, step 0. Unlike ``resume_from`` the optimizer groups
     may differ, e.g. a run that trains only the policy of an earlier joint run (``--spec.train-head False``)."""
+    init_policy_gaze: Path | None = None
+    """Start the policy's scorer from the head of this ``gaze`` checkpoint (``task.load_gaze_head``): a head built like
+    the policy (same width / block_layers / levels, history, FiLM of width ``cond_dim``, no centre-bias term), trained
+    with a zero cue. The policy's cue input (``prompt_cond``) starts at zero and the cosine map's gate at 0, so at
+    step 0 the policy computes the gaze head. Needs ``--rl.history``; a fresh run only (a resume loads its own)."""
     tracker: Literal["comet", "wandb", "none"] = "wandb"
     wandb_project: str | None = field(default_factory=_default_wandb_project)
     wandb_entity: str | None = field(default_factory=_default_wandb_entity)

@@ -573,6 +573,11 @@ class SearchRunTask:
             # The policy's own embedding rides on the scorer module, so the harness treats it as
             # policy parameters everywhere (requires_grad, grad clipping, DDP sync, checkpoint).
             jp.scorer.add_module("target_embed", nn.Embedding(len(self._classes()), c.cond_dim).to(device))
+        if c.init_policy_gaze is not None:
+            if not self._prompt_mode:
+                raise ValueError("--cfg.init-policy-gaze: prompt-cued search only (the cue enters through prompt_cond)")
+            load_gaze_head(jp.scorer, torch.load(c.init_policy_gaze, map_location="cpu", weights_only=False),
+                           source=c.init_policy_gaze)
         self._joint = jp
         return jp
 
@@ -810,11 +815,15 @@ class SearchRunTask:
         return torch.cat([tp[:k_tp], ta[:n - k_tp]])
 
     def _policy_logits(self, model, joint, state: RecurrentState, targets: Tensor, idx: Tensor,
-                       beta: Tensor | None = None, centres: Tensor | None = None) -> Tensor:
+                       beta: Tensor | None = None, centres: Tensor | None = None,
+                       past: Tensor | None = None) -> Tensor:
         """[n, Gp, Gp] scorer logits on ``state`` for the batch rows ``idx``: the
         distribution the policy draws the NEXT fixation from. The scorer is deterministic
         (no BatchNorm, no dropout), so this equals the selector's own forward. The encoder's
-        rolling reference is restored, so a mid-rollout call cannot shift later features."""
+        rolling reference is restored, so a mid-rollout call cannot shift later features.
+        ``past`` [B, t, 2] (cy, cx): every glimpse centre so far, for a policy with the history input (required)."""
+        if joint.policy_selector.history and past is None:
+            raise ValueError("a policy with the history input needs the glimpse centres so far (past)")
         st = RecurrentState(canvas=state.canvas[idx], recurrent_cls=state.recurrent_cls[idx],
                             policy_tokens=None if state.policy_tokens is None else state.policy_tokens[idx])
         enc = joint.policy_selector.encoder
@@ -829,7 +838,7 @@ class SearchRunTask:
                 tmap = (model.cosine_map(_canvas_hidden(model, st, self.canvas_grid(model)).float(), targets[idx])
                         if self._prompt_mode and self.cfg.prompt.cosine_map else None)
                 feats = joint.policy_selector.scorer_input(enc(st).float(), None if centres is None else centres[idx],
-                                                           tmap)
+                                                           tmap, None if past is None else past[idx])
                 scores = joint.scorer(feats, cond=cond)
                 if joint.policy_selector.task_map_residual:  # the selector adds w_pi * c (residual policy)
                     assert tmap is not None
@@ -841,15 +850,15 @@ class SearchRunTask:
         return scores.reshape(len(idx), g, g).float()
 
     def _viz_capture(self, model, *, hidden, logits, presence, state, centers, targets, joint,
-                     idx: Tensor, beta: Tensor | None = None) -> dict:
+                     idx: Tensor, beta: Tensor | None = None, past: Tensor | None = None) -> dict:
         """One glimpse of the figure for the batch rows ``idx`` (``_viz_index``), on CPU.
-        ``logits`` / ``presence`` are already restricted to those rows."""
+        ``logits`` / ``presence`` are already restricted to those rows. ``past``: as ``_policy_logits``."""
         return {"idx": idx.cpu(),
                 "center": centers[idx].detach().float().cpu(),
                 "logits": logits.detach().float().cpu(),
                 "presence": presence.detach().float().cpu() if presence is not None else None,
                 "canvas": hidden[idx].detach().float().cpu(),
-                "policy_next": (self._policy_logits(model, joint, state, targets, idx, beta, centers).cpu()
+                "policy_next": (self._policy_logits(model, joint, state, targets, idx, beta, centers, past).cpu()
                                 if joint is not None else None)}
 
     def _episode(self, frames: list[dict], *, images, boxes, targets, present, labels: list[str] | None = None):
@@ -888,9 +897,12 @@ class SearchRunTask:
         idx = self._viz_index(bound.boxes)
         with torch.no_grad():
             logits, pres = core.search_head(gout.readout[idx].float(), bound.cue()[idx])
+        jp = self._joint
+        past = (jp.policy_selector.past_centres(len(viewpoint.centers), viewpoint.centers.device)
+                if jp is not None and jp.policy_selector.history else None)  # the training rollout's own selector
         return self._viz_capture(core, hidden=gout.readout, logits=logits, presence=pres, state=gout.state,
-                                 centers=viewpoint.centers, targets=bound.cue(), joint=self._joint, idx=idx,
-                                 beta=getattr(bound, "saccade_beta", None))
+                                 centers=viewpoint.centers, targets=bound.cue(), joint=jp, idx=idx,
+                                 beta=getattr(bound, "saccade_beta", None), past=past)
 
     def render_viz(self, viz, *, batch, run_dir, step):
         """Training-rollout figure -> ``{run_dir}/visualization/search_train/``."""
@@ -925,6 +937,7 @@ class SearchRunTask:
                                                             "fix_overlap", "fix_cell", "cos_in", "cos_overlap",
                                                             "cos_cell", "cos_max", "scene_cos", "saccade_len")}
         prev_centre: list[Tensor] = []  # the previous fixation, for the saccade length
+        seen: list[Tensor] = []  # every glimpse centre (cy, cx) so far: the figure's history input
         cosine = self._cosine_eval
         frac = self.cfg.overlap_box_frac
         visited = torch.zeros(B, cg * cg, dtype=torch.bool, device=images.device)
@@ -981,12 +994,13 @@ class SearchRunTask:
                     checks["cos_cell"].append(cell_overlaps_box(g_cos, boxes, grid=cg))
                     checks["cos_max"].append(cos.max(-1).values)
                     last_cos[:] = [cos.view(B, cg, cg)]
+            seen.append(vp.centers.float())
             if record is not None:
                 idx = self._viz_index(boxes)
                 record.append(self._viz_capture(model, hidden=hidden, logits=logits[idx],
                                                 presence=pres[idx] if pres is not None else None,
                                                 state=out.state, centers=vp.centers, targets=targets,
-                                                joint=joint, idx=idx))
+                                                joint=joint, idx=idx, past=torch.stack(seen, 1)))
             mark(vp)
             last_logits[:] = [logits]
             return out.state
@@ -1507,4 +1521,59 @@ class SearchRunTask:
         return meta
 
 
-__all__ = ["BoundSearchTask", "SearchRunTask", "POLICY_FEATURE_GROUPS"]
+def load_gaze_head(scorer: nn.Module, payload: dict, *, source: Any) -> None:
+    """``--cfg.init-policy-gaze``: the search policy's ``scorer`` takes every weight of a gaze checkpoint's head
+    (``gaze.model.GazeHead`` with ``film_cond_dim``, groups (ln_feat, history)). The scorer's groups are (ln_feat,
+    [task_map,] history): the history group's weights move to its index, the map's group keeps its fresh weights with
+    gate 0; ``prompt_cond`` (the cue input) is zeroed, so the cue is 0 as in gaze training and the policy computes the
+    head exactly. Refused: a head of another shape, with the centre-bias term, or with a fixed output scale."""
+    from canvit.core.policy.features import HISTORY, TASK_MAP
+
+    meta = payload.get("metadata", {})
+    if meta.get("task") != "gaze":
+        raise ValueError(f"{source}: not a gaze checkpoint (task {meta.get('task')!r})")
+    head = {k[len("head."):]: v for k, v in payload["model_state"].items() if k.startswith("head.")}
+    kw = payload["model_config"]["head_kw"]
+    if kw.get("centre_bias", True) or kw.get("history_last_only", False) or not kw.get("history"):
+        raise ValueError(f"{source}: the head needs history, all past fixations and no centre-bias term; has {kw}")
+    if float(head["score_scale"]) != 1.0:
+        raise ValueError(f"{source}: the head's scores carry a fixed scale {float(head['score_scale'])}")
+    groups = tuple(scorer.frontend.groups)
+    if groups[0] != "ln_feat" or groups[-1] != HISTORY or set(groups[1:-1]) - {TASK_MAP}:
+        raise ValueError(f"the policy's input groups {groups} do not fit a gaze head (ln_feat, history): --rl.history")
+    hist = len(groups) - 1
+    rename = {f"frontend.{m}.1.": f"frontend.{m}.{hist}." for m in ("proj", "norm")}
+    gaze = {}
+    for k, v in head.items():
+        if not k.startswith("scorer."):
+            continue
+        k = k[len("scorer."):]
+        for old, new in rename.items():
+            if k.startswith(old):
+                k = new + k[len(old):]
+        gaze[k] = v
+    own = scorer.state_dict()
+    fresh = {k for k in own if k.startswith("prompt_cond.")}
+    if TASK_MAP in groups:
+        i = groups.index(TASK_MAP)
+        fresh |= {k for k in own if k.startswith((f"frontend.proj.{i}.", f"frontend.norm.{i}."))}
+    if set(gaze) != set(own) - fresh:
+        odd = sorted(set(gaze) ^ (set(own) - fresh))
+        raise ValueError(f"{source}: the gaze head is not built like this policy: {odd[:6]} ...")
+    bad = [k for k in gaze if gaze[k].shape != own[k].shape and k != "frontend.gate"]
+    if bad:
+        raise ValueError(f"{source}: shapes differ from the policy's: {bad[:6]}")
+    gate = own["frontend.gate"].clone()
+    gate[0], gate[hist] = gaze["frontend.gate"][0], gaze["frontend.gate"][1]
+    if TASK_MAP in groups:
+        gate[groups.index(TASK_MAP)] = 0.0
+    with torch.no_grad():
+        scorer.load_state_dict(own | {k: v.to(own[k].device, own[k].dtype) for k, v in gaze.items()}
+                               | {"frontend.gate": gate})
+        if hasattr(scorer, "prompt_cond"):
+            scorer.prompt_cond.weight.zero_()
+            scorer.prompt_cond.bias.zero_()
+    log.info("policy started from the gaze head of %s (groups %s; cue input zeroed, map gate 0)", source, groups)
+
+
+__all__ = ["BoundSearchTask", "SearchRunTask", "POLICY_FEATURE_GROUPS", "load_gaze_head"]

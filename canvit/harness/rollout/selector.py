@@ -127,10 +127,12 @@ class PolicySelector:
         self._past = []
         return self.fallback.start_rollout(t0_type=t0_type, batch_size=batch_size, device=device)
 
-    def scorer_input(self, feats: Tensor, centres: Tensor | None, task_map: Tensor | None = None) -> Tensor:
+    def scorer_input(self, feats: Tensor, centres: Tensor | None, task_map: Tensor | None = None,
+                     past: Tensor | None = None) -> Tensor:
         """The scorer's input for the state encoder's ``feats`` [B, C, G, G] when the policy looks at
         ``centres`` [B, 2] (cy, cx) now (None: the scene centre, before any glimpse): ``feats`` itself,
-        or with the task's map ``task_map`` [B, G', G'] (``self.task_map``) and then the efference copy appended.
+        or with the task's map ``task_map`` [B, G', G'] (``self.task_map``) and then the efference copy or the
+        history appended (``history_input``: of ``past``, else of this rollout's glimpses so far).
         Every caller that runs the scorer itself (figures, teacher-forced evaluation) must go through this, so the
         input is the selector's own."""
         if self.task_map:
@@ -141,6 +143,8 @@ class PolicySelector:
             if m.shape[-1] != feats.shape[-1]:
                 m = F.adaptive_avg_pool2d(m, feats.shape[-1])
             feats = torch.cat([feats, m.to(feats.dtype)], dim=1)
+        if self.history:
+            return self.history_input(feats, past)
         if not self.efference_copy:
             return feats
         from canvit.core.policy.features import efference_copy_map
@@ -170,11 +174,16 @@ class PolicySelector:
         if self.history and self._past:
             self._past[-1] = centres.detach()
 
-    def history_input(self, feats: Tensor) -> Tensor:
-        """``feats`` [B, C, G, G] with the history maps of this rollout's glimpse centres so far appended."""
+    def past_centres(self, batch_size: int, device: torch.device | str = "cpu") -> Tensor:
+        """[B, t, 2] (cy, cx) of this rollout's glimpses so far (t0's included), the history's input."""
+        return torch.stack(self._past, 1) if self._past else torch.zeros(batch_size, 0, 2, device=device)
+
+    def history_input(self, feats: Tensor, past: Tensor | None = None) -> Tensor:
+        """``feats`` [B, C, G, G] with the history maps appended: of ``past`` [B, t, 2] (cy, cx) when given (a caller
+        that runs the scorer outside this selector's rollout, e.g. figures), else of this rollout's glimpses so far."""
         from canvit.core.policy.features import history_maps
-        B = feats.shape[0]
-        past = torch.stack(self._past, 1) if self._past else torch.zeros(B, 0, 2, device=feats.device)
+        if past is None:
+            past = self.past_centres(feats.shape[0], feats.device)
         maps = history_maps(past.to(feats.device).float().flip(-1), grid=feats.shape[-1])  # (cy, cx) -> (x, y)
         return torch.cat([feats, maps.to(feats.dtype)], dim=1)
 
@@ -206,7 +215,7 @@ class PolicySelector:
         if self.task_map:
             map_fn = getattr(ctx, "task_map", None)
             tmap = map_fn(state) if map_fn is not None else None
-            feats = self.scorer_input(feats, self._last_centres, tmap)
+            feats = self.scorer_input(feats, self._last_centres, tmap)  # (+ the history, if any)
         elif self.efference_copy:
             feats = self.scorer_input(feats, self._last_centres)
         elif self.history:

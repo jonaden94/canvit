@@ -203,7 +203,8 @@ class GazeRunTask:
         if world_size > 1:
             raise RuntimeError("gaze does not support DDP: its loader does not shard by rank")
         c = self.cfg
-        train = ConcatDataset([self.dataset(k, "train", c.train_fraction) for k in range(len(self.sets))])
+        train = ConcatDataset([self.dataset(k, sp, c.train_fraction) for k in range(len(self.sets))
+                               for sp in c.train_splits])
         log.info("training scanpaths: %s", [len(d) for d in train.datasets])
         order = EpochOrder(len(train), batch_size=c.batch_size, seed=c.seed, start_step=self._start_step, mirror=c.mirror)
         if c.mirror:
@@ -227,6 +228,10 @@ class GazeRunTask:
         kw = {"history": c.history, "width": c.width, "block_layers": c.block_layers, "levels": c.levels}
         if c.history_last_only:  # only when set, so earlier checkpoints' head_kw stay as they were
             kw["history_last_only"] = True
+        if c.film_cond_dim is not None:
+            kw["film_cond_dim"] = c.film_cond_dim
+        if not c.centre_bias_term:
+            kw["centre_bias"] = False
         return kw
 
     def build_model(self, device, prior_model_config=None):

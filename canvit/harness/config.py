@@ -183,7 +183,8 @@ class JointPolicyConfig:
     """Give the policy the gaze head's fixation history (``core.policy.features.history_maps`` of every glimpse
     centre so far, t0's included; group ``HISTORY`` after the canvas groups), so its scorer has exactly the keys of
     ``gaze.model.GazeHead.scorer`` and a gaze run can start from all of it (``GazeConfig.init_policy_full``).
-    Off (default): every run unchanged. Refused with efference_copy, a task map, SAC and policy tokens."""
+    Off (default): every run unchanged. With a task map (visual search's cosine map) the groups are canvas, map,
+    history. Refused with efference_copy, SAC and policy tokens."""
     saccade_cost: Literal["none", "log"] = "none"
     """``log``: c(d) = log(1 + d / r), r = ``saccade_cost_r`` (default: half a policy-grid cell) — the
     form that fits human saccade lengths best post hoc; with a large r it is linear in d (the

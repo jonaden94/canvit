@@ -24,25 +24,34 @@ PRETRAINING_ONLY_PREFIXES = ("scene_cls_head.", "scene_patches_head.", "cls_stan
 class GazeHead(nn.Module):
     """Scores [B, G*G] = score_scale * scorer(features, history) + w * log centre bias (w learned, 1 at the start).
 
-    ``score_scale`` is fixed, 1 unless the inner layers come from another policy (``load_policy``)."""
+    ``score_scale`` is fixed, 1 unless the inner layers come from another policy (``load_policy``).
+
+    ``film_cond_dim``: the scorer gets the FiLM layers of a search policy (``ViewpointScorer(film_cond_dim=...)``), fed a
+    ZERO cue, so that a search policy whose cue input starts at zero computes exactly this head
+    (``search.task``'s ``init_policy_gaze``). ``centre_bias=False``: no centre-bias term (w is a buffer fixed at 0)."""
 
     score_scale: Tensor
 
     def __init__(self, *, feature_dim: int, history: bool, width: int, block_layers: int, levels: int,
-                 history_last_only: bool = False):
+                 history_last_only: bool = False, film_cond_dim: int | None = None, centre_bias: bool = True):
         super().__init__()
         self.history, self.history_last_only = history, history_last_only
         self.scorer = ViewpointScorer(
             canvas_dim=feature_dim, width=width, n_scale=1, scales=(1.0,), centers_per_axis=POLICY_GRID,
             block_layers=block_layers, levels=levels, action_space="fixation", input_norm="none",
-            groups=("ln_feat", HISTORY) if history else ("ln_feat",))
-        self.prior_weight = nn.Parameter(torch.ones(()))
+            groups=("ln_feat", HISTORY) if history else ("ln_feat",), film_cond_dim=film_cond_dim)
+        if centre_bias:
+            self.prior_weight = nn.Parameter(torch.ones(()))
+        else:
+            self.register_buffer("prior_weight", torch.zeros(()))
         self.register_buffer("score_scale", torch.ones(()))
 
     def forward(self, feats: Tensor, past: Tensor, log_prior: Tensor) -> Tensor:
         """``feats`` [B, C, G, G], ``past`` [B, t, 2] fixations so far, ``log_prior`` [B, G*G] (finite)."""
         x = torch.cat([feats, history_maps(past, last_only=self.history_last_only)], 1) if self.history else feats
-        return self.score_scale * self.scorer(x).flatten(1) + self.prior_weight * log_prior
+        d = self.scorer.film_cond_dim
+        cond = None if d is None else x.new_zeros(x.shape[0], d)
+        return self.score_scale * self.scorer(x, cond=cond).flatten(1) + self.prior_weight * log_prior
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         state_dict.setdefault(prefix + "score_scale", torch.ones(()))  # checkpoints from before it existed
