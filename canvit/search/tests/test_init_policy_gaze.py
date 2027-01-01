@@ -5,6 +5,7 @@ history input next to the task map (canvas, map, history), and the gaze head wit
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -129,6 +130,37 @@ def test_frozen_cue_inputs_stay_at_zero_under_adamw_while_the_rest_learns():
     gate = jp.scorer.frontend.gate.detach()
     assert gate[1].item() == 0.0 and not torch.equal(gate[[0, 2]], gate0[[0, 2]])  # map gate held, the others learn
     assert any(not torch.equal(p.detach(), other[k]) for k, p in jp.scorer.named_parameters() if k in other)
+
+
+def test_kl_to_the_gaze_head_scores_the_same_input_and_adds_beta_kl_to_the_policy_loss():
+    rl, jp = _policy()
+    load_gaze_head(jp.scorer, _payload(_trained(_head(rl))), source="test")
+    sel = jp.policy_selector
+    sel.kl_ref = copy.deepcopy(jp.scorer).requires_grad_(False).eval()
+    feats, vec = torch.randn(2, _D, _G, _G), torch.randn(2, _EMBED)
+    sel.encoder = lambda state: feats
+    ctx = sel.start_rollout(t0_type=ViewpointType.FULL, batch_size=2, device=_CPU)
+    ctx.task_map = lambda state: torch.randn(2, _G, _G)
+    ctx.cond = lambda: jp.scorer.prompt_cond(vec)
+    sel.select(vp_type=ViewpointType.FULL, ctx=ctx, t=0, batch_size=2, device=_CPU, state=None)
+    with torch.no_grad():  # evaluation: no reference forward
+        sel.select(vp_type=ViewpointType.RANDOM, ctx=ctx, t=1, batch_size=2, device=_CPU, state=None)
+    assert "ref_scores" not in sel.last_aux
+    sel.select(vp_type=ViewpointType.RANDOM, ctx=ctx, t=2, batch_size=2, device=_CPU, state=None)
+    aux = sel.last_aux
+    assert torch.allclose(aux["ref_scores"], aux["scores"].detach(), atol=1e-6)  # at the start policy = head
+    ref = aux["ref_scores"] + torch.randn_like(aux["ref_scores"])  # a moved policy
+    sel.last_aux = None  # holds graph tensors, which deepcopy refuses
+    with_kl, without = copy.deepcopy(jp), copy.deepcopy(jp)  # same reward normaliser state for both calls
+    with_kl.kl_beta = 0.5
+    reward = torch.randn(2)
+    la = with_kl.glimpse_loss(depth=2, scores=aux["scores"], flat_idx=aux["flat_idx"], reward=reward, ref_scores=ref)
+    lb = without.glimpse_loss(depth=2, scores=aux["scores"], flat_idx=aux["flat_idx"], reward=reward, ref_scores=ref)
+    logp_ref = ref.log_softmax(1)
+    kl = (logp_ref.exp() * (logp_ref - aux["scores"].log_softmax(1))).sum(1).mean()
+    assert torch.allclose(la - lb, jp.rl_weight * 0.5 * kl, atol=1e-5)  # kl_beta 0 (default): no term
+    with_kl.end_rollout()
+    assert torch.allclose(with_kl.last_step["kl_to_ref"], kl.detach(), atol=1e-5)
 
 
 def test_search_policy_without_task_map_takes_the_head_too():

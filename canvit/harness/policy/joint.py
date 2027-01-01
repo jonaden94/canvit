@@ -168,6 +168,8 @@ class JointPolicy:
     _rollout_entropies: list = field(default_factory=list)  # entropy_update='per_rollout' accumulator
     _logged_entropies: list = field(default_factory=list)  # inline PG: this rollout's entropies, for logging
     critic: TwinCritic | None = None  # SAC only: twin soft-Q critics (canvas U-Nets)
+    kl_beta: float = 0.0  # weight of KL(pi_ref || pi) in glimpse_loss when the selector hands ref_scores
+    _rollout_kl: list = field(default_factory=list)  # this rollout's per-glimpse KL (logging)
     target_net: TwinCritic | None = None  # SAC only: their Polyak-averaged copy (no grad)
     critic_encoder: object | None = None  # SAC only: StateEncoder the critics read the canvas through
     _sac_actor: list = field(default_factory=list)  # SAC: this rollout's per-step actor losses (logging)
@@ -454,6 +456,9 @@ class JointPolicy:
             for k in sorted({k for s in self._rollout_presence for k in s}):
                 self.last_step[k] = torch.stack([s[k] for s in self._rollout_presence if k in s]).nanmean()
             self._rollout_presence = []
+        if self._rollout_kl:
+            self.last_step["kl_to_ref"] = torch.stack(self._rollout_kl).mean()
+            self._rollout_kl = []
         if self._rollout_saccades:
             lens, costs = zip(*self._rollout_saccades)
             self.last_step["saccade_len"] = torch.stack(lens).mean()
@@ -598,7 +603,8 @@ class JointPolicy:
     def glimpse_loss(self, *, depth: int, scores: Tensor, flat_idx: Tensor, reward: Tensor,
                      mask: Tensor | None = None, extra_idx: Tensor | None = None,
                      extra_reward: Tensor | None = None, saccade_len: Tensor | None = None,
-                     saccade_beta: Tensor | None = None, presence_delta: Tensor | None = None) -> Tensor:
+                     saccade_beta: Tensor | None = None, presence_delta: Tensor | None = None,
+                     ref_scores: Tensor | None = None) -> Tensor:
         """The weighted policy loss for ONE glimpse. ``scores`` [B, A] carries grad
         (the train-mode scorer forward); ``flat_idx`` [B] is the taken candidate;
         ``reward`` [B] is the raw fractional distill-MSE reduction (detached). ``mask``: as
@@ -644,4 +650,9 @@ class JointPolicy:
             target = self._cost_target(depth, reward, mask, cost, saccade_beta)
             loss = (qreg_loss(scores[mask], flat_idx[mask], target[mask])[0] if bool(mask.any())
                     else scores.sum() * 0.0)
+        if ref_scores is not None and self.kl_beta > 0:  # KL(pi_ref || pi) over every trial (--cfg.policy-kl-gaze)
+            logp_ref = F.log_softmax(ref_scores.float(), dim=1)
+            kl = (logp_ref.exp() * (logp_ref - F.log_softmax(scores.float(), dim=1))).sum(1).mean()
+            self._rollout_kl.append(kl.detach())
+            loss = loss + self.kl_beta * kl
         return self.rl_weight * loss

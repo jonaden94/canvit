@@ -10,6 +10,7 @@ policy trained JOINTLY (``default_spec``).
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections.abc import Callable
@@ -578,6 +579,13 @@ class SearchRunTask:
                 raise ValueError("--cfg.init-policy-gaze: prompt-cued search only (the cue enters through prompt_cond)")
             load_gaze_head(jp.scorer, torch.load(c.init_policy_gaze, map_location="cpu", weights_only=False),
                            source=c.init_policy_gaze)
+        if c.policy_kl_gaze > 0:
+            if c.init_policy_gaze is None:
+                raise ValueError("--cfg.policy-kl-gaze needs --cfg.init-policy-gaze (the KL's reference is that head)")
+            ref = copy.deepcopy(jp.scorer).requires_grad_(False).eval()  # not a submodule: not trained or saved
+            jp.policy_selector.kl_ref = ref
+            jp.kl_beta = c.policy_kl_gaze
+            log.info("policy loss + %g * KL(gaze head || policy) at every policy glimpse", c.policy_kl_gaze)
         if c.freeze_policy_cue:
             freeze_policy_cue(jp.scorer)
         self._joint = jp

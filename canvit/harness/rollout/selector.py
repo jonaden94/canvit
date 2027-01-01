@@ -111,6 +111,10 @@ class PolicySelector:
     """Append the gaze head's fixation history (``core.policy.features.history_maps`` of every glimpse centre of this
     rollout so far, t0's included) as the scorer's last ``HISTORY_CHANNELS`` channels (``JointPolicyConfig.history``).
     Off (default): byte-identical to before, no extra state."""
+    kl_ref: object | None = None
+    """A frozen reference scorer (search, ``--cfg.policy-kl-gaze``: the gaze head the policy started from). When set and
+    gradients are on, every policy pick also scores the same input with it (``no_grad``, cue 0) into
+    ``last_aux["ref_scores"]`` for the KL term of ``JointPolicy.glimpse_loss``. None (default): byte-identical."""
     _past: list = field(default_factory=list, init=False, repr=False)
     # every glimpse centre (cy, cx) of this rollout (history); init=False as _last_centres
     _last_centres: Tensor | None = field(default=None, init=False, repr=False)
@@ -263,6 +267,11 @@ class PolicySelector:
                 on_pol = torch.rand(batch_size, device=device, generator=self.generator) < self.prime_on_policy
                 idx = torch.where(on_pol, idx, rand_idx)
         self.last_aux = {"feats": feats, "flat_idx": idx, "scores": scores}
+        if self.kl_ref is not None and torch.is_grad_enabled():
+            with torch.no_grad():
+                ref_cond = None if cond is None else torch.zeros_like(cond)
+                ref = self.kl_ref(feats.float()) if ref_cond is None else self.kl_ref(feats.float(), cond=ref_cond)
+            self.last_aux["ref_scores"] = ref.reshape(batch_size, -1)  # type: ignore[union-attr]
         acts = self.vp_flat[idx]
         if self.efference_copy:
             self._last_centres = acts[:, :2].detach()

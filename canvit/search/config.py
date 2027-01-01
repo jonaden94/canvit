@@ -420,6 +420,10 @@ class SearchConfig:
     freeze_policy_cue: bool = False
     """Probe (row 51): the policy's cue inputs get zero gradients, so they stay at their start: ``prompt_cond`` (zero
     after ``init_policy_gaze``) and the cosine map's gate entry (0). Prompt-cued search only."""
+    policy_kl_gaze: float = 0.0
+    """Row 51: weight beta of ``KL(pi_gaze || pi)`` added to the policy loss at every policy glimpse, pi_gaze = a frozen
+    copy of the policy right after ``init_policy_gaze`` (the gaze head; cue 0, map gate 0) scoring the same input.
+    0 (default): off. Needs ``init_policy_gaze``."""
     tracker: Literal["comet", "wandb", "none"] = "wandb"
     wandb_project: str | None = field(default_factory=_default_wandb_project)
     wandb_entity: str | None = field(default_factory=_default_wandb_entity)

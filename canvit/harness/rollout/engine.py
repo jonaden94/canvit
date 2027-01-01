@@ -487,6 +487,8 @@ def run_rollout(
                     cur_p = p_fn(gout.readout)
                     extra_kw["presence_delta"] = cur_p - prev_p
                     prev_p = cur_p
+                if aux.get("ref_scores") is not None:  # search --cfg.policy-kl-gaze
+                    extra_kw["ref_scores"] = aux["ref_scores"]
                 ploss = joint.glimpse_loss(depth=t, scores=aux["scores"], flat_idx=aux["flat_idx"], reward=reward,
                                            **mask_kw, **extra_kw, **({"saccade_len": sacc_len, **beta_kw}
                                                                      if measure_saccades else {}))
