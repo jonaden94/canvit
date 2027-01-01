@@ -417,6 +417,9 @@ class SearchConfig:
     the policy (same width / block_layers / levels, history, FiLM of width ``cond_dim``, no centre-bias term), trained
     with a zero cue. The policy's cue input (``prompt_cond``) starts at zero and the cosine map's gate at 0, so at
     step 0 the policy computes the gaze head. Needs ``--rl.history``; a fresh run only (a resume loads its own)."""
+    freeze_policy_cue: bool = False
+    """Probe (row 51): the policy's cue inputs get zero gradients, so they stay at their start: ``prompt_cond`` (zero
+    after ``init_policy_gaze``) and the cosine map's gate entry (0). Prompt-cued search only."""
     tracker: Literal["comet", "wandb", "none"] = "wandb"
     wandb_project: str | None = field(default_factory=_default_wandb_project)
     wandb_entity: str | None = field(default_factory=_default_wandb_entity)

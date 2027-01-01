@@ -578,6 +578,8 @@ class SearchRunTask:
                 raise ValueError("--cfg.init-policy-gaze: prompt-cued search only (the cue enters through prompt_cond)")
             load_gaze_head(jp.scorer, torch.load(c.init_policy_gaze, map_location="cpu", weights_only=False),
                            source=c.init_policy_gaze)
+        if c.freeze_policy_cue:
+            freeze_policy_cue(jp.scorer)
         self._joint = jp
         return jp
 
@@ -1576,4 +1578,22 @@ def load_gaze_head(scorer: nn.Module, payload: dict, *, source: Any) -> None:
     log.info("policy started from the gaze head of %s (groups %s; cue input zeroed, map gate 0)", source, groups)
 
 
-__all__ = ["BoundSearchTask", "SearchRunTask", "POLICY_FEATURE_GROUPS", "load_gaze_head"]
+def freeze_policy_cue(scorer: nn.Module) -> None:
+    """``--cfg.freeze-policy-cue``: zero gradients for the cue inputs (``prompt_cond``, the cosine map's gate entry), so
+    AdamW (zero moments, decoupled decay of a zero weight) leaves them where they start. Hooks, not requires_grad: the
+    harness sets requires_grad on every policy parameter."""
+    from canvit.core.policy.features import TASK_MAP
+
+    if not hasattr(scorer, "prompt_cond"):
+        raise ValueError("--cfg.freeze-policy-cue: the policy has no cue input (prompt_cond)")
+    for p in scorer.prompt_cond.parameters():
+        p.register_hook(torch.zeros_like)
+    groups = tuple(scorer.frontend.groups)
+    if TASK_MAP in groups:
+        keep = torch.ones_like(scorer.frontend.gate)
+        keep[groups.index(TASK_MAP)] = 0.0
+        scorer.frontend.gate.register_hook(lambda g: g * keep)
+    log.info("policy cue inputs frozen (prompt_cond%s): zero gradients", ", map gate" if TASK_MAP in groups else "")
+
+
+__all__ = ["BoundSearchTask", "SearchRunTask", "POLICY_FEATURE_GROUPS", "load_gaze_head", "freeze_policy_cue"]

@@ -17,7 +17,7 @@ from canvit.gaze.model import GazeHead
 from canvit.harness.config import FoveatedScaleConfig
 from canvit.harness.rollout.viewpoint import ViewpointType
 from canvit.harness.tests.test_efference_copy import _G, _selector
-from canvit.search.task import load_gaze_head
+from canvit.search.task import freeze_policy_cue, load_gaze_head
 
 _CPU = torch.device("cpu")
 _D, _COND, _EMBED = 8, 16, 12  # canvas dim, cue width, prompt vector width
@@ -110,6 +110,25 @@ def test_search_policy_from_a_gaze_head_scores_like_it_at_step_0_and_its_cue_inp
         assert not torch.allclose(jp.scorer(x, cond=torch.randn(2, _COND)).flatten(1), want, atol=1e-3)
         jp.scorer.frontend.gate[1] = 1.0
         assert not torch.allclose(jp.scorer(x, cond=jp.scorer.prompt_cond(vec)).flatten(1), want, atol=1e-3)
+
+
+def test_frozen_cue_inputs_stay_at_zero_under_adamw_while_the_rest_learns():
+    rl, jp = _policy()
+    load_gaze_head(jp.scorer, _payload(_trained(_head(rl))), source="test")
+    freeze_policy_cue(jp.scorer)
+    gate0 = jp.scorer.frontend.gate.detach().clone()
+    other = {k: v.detach().clone() for k, v in jp.scorer.named_parameters() if not k.startswith("prompt_cond.")}
+    opt = torch.optim.AdamW(jp.scorer.parameters(), lr=1e-2, weight_decay=0.1)
+    feats, past = torch.randn(2, _D, _G, _G), torch.rand(2, 4, 2) * 2 - 1
+    x = torch.cat([feats, torch.randn(2, 1, _G, _G), history_maps(past)], 1)
+    for _ in range(3):
+        opt.zero_grad()
+        jp.scorer(x, cond=jp.scorer.prompt_cond(torch.randn(2, _EMBED))).flatten(1).log_softmax(-1)[:, 5].sum().backward()
+        opt.step()
+    assert jp.scorer.prompt_cond.weight.abs().sum() == 0 and jp.scorer.prompt_cond.bias.abs().sum() == 0
+    gate = jp.scorer.frontend.gate.detach()
+    assert gate[1].item() == 0.0 and not torch.equal(gate[[0, 2]], gate0[[0, 2]])  # map gate held, the others learn
+    assert any(not torch.equal(p.detach(), other[k]) for k, p in jp.scorer.named_parameters() if k in other)
 
 
 def test_search_policy_without_task_map_takes_the_head_too():
