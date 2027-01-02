@@ -100,11 +100,15 @@ HIST=""
 case $ARM in *-hist) HIST=1; ARM=${ARM%-hist}
   case $ARM in exp52a|exp52a-*) ;; *) echo "REFUSING: -hist only for the exp52a (basic-v6) arms"; exit 1 ;; esac
   [ -z "${INIT_GAZE:-}" ] || [ -f "$INIT_GAZE" ] || { echo "REFUSING: $INIT_GAZE missing"; exit 1; } ;; esac
+# KL_GAZE=<beta> (row 51, c3, 2027-01-02 via canvit_manager): with -hist + INIT_GAZE, the policy loss gets
+# beta * KL(gaze head || policy) to a frozen copy of the loaded head (--cfg.policy-kl-gaze). Run name + -kl<beta>.
+if [ -n "${KL_GAZE:-}" ] && { [ -z "$HIST" ] || [ -z "${INIT_GAZE:-}" ]; }; then echo "REFUSING: KL_GAZE needs an -hist arm with INIT_GAZE"; exit 1; fi
 case $ARM in exp52a) RUN_NAME=exp52a-v6-s$SEED ;; esac
 V6=""
 case $ARM in exp52a-*) V6=1; RUN_NAME=$ARM-v6-s$SEED; ARM=${ARM#exp52a-} ;; esac
 [ -n "$EF" ] && RUN_NAME=$RUN_NAME-ef$FREEZE_TAG
 [ -n "$HIST" ] && RUN_NAME=$RUN_NAME-hist${INIT_GAZE:+-gazeinit}
+[ -n "${KL_GAZE:-}" ] && RUN_NAME=$RUN_NAME-kl$KL_GAZE
 LR=0.0004
 MAX_STEPS="${MAX_STEPS:-20000}"
 STEPS_PER_JOB="${STEPS_PER_JOB:-4000}"
@@ -181,6 +185,7 @@ HUMANLIKE_ARGS="${HUMANLIKE_ARGS---opts.human-eval-every 4000 --opts.human-eval-
 # -ef: frozen as the policy-only arm (cosmap-policyonly-centred), from FREEZE_FROM's weights; tyro takes the last flag
 [ -n "$EF" ] && ARM_ARGS="$ARM_ARGS --spec.train-backbone False --spec.task-grad-to-backbone False --spec.train-head False --cfg.prompt.optim-group head --cfg.prompt.scene-optim-group head --cfg.seed-ckpt $FREEZE_FROM --opts.keep-ckpts 0"
 [ -n "$HIST" ] && ARM_ARGS="$ARM_ARGS --rl.history${INIT_GAZE:+ --cfg.init-policy-gaze $INIT_GAZE} --opts.keep-ckpts 0"
+[ -n "${KL_GAZE:-}" ] && ARM_ARGS="$ARM_ARGS --cfg.policy-kl-gaze $KL_GAZE"
 EXTRA_ARGS="$(echo $COMMON) $ARM_ARGS $HUMANLIKE_ARGS"
 [ -n "${PRINT_ARGS:-}" ] && { echo "$EXTRA_ARGS"; exit 0; }
 TRAIN_COMMIT="${TRAIN_COMMIT:?TRAIN_COMMIT=<canvit main commit with --cfg.prompt.cosine-map>}"
